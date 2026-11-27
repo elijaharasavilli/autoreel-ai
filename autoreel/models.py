@@ -30,6 +30,14 @@ class ClipStatus(enum.StrEnum):
     REJECTED = "rejected"
 
 
+class PostStatus(enum.StrEnum):
+    SCHEDULED = "scheduled"
+    PUBLISHING = "publishing"
+    PUBLISHED = "published"
+    FAILED = "failed"
+    CANCELLED = "cancelled"
+
+
 class JobStatus(enum.StrEnum):
     PENDING = "pending"
     RUNNING = "running"
@@ -204,3 +212,28 @@ class PostMetadata(Base):
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utcnow, onupdate=utcnow
     )
+
+
+class ScheduledPost(Base):
+    """One clip waiting to be (or already) posted to Instagram."""
+
+    __tablename__ = "scheduled_posts"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
+    clip_id: Mapped[str] = mapped_column(ForeignKey("clips.id", ondelete="CASCADE"))
+    video_id: Mapped[str] = mapped_column(ForeignKey("videos.id", ondelete="CASCADE"))
+    title: Mapped[str] = mapped_column(String(200), default="")
+    scheduled_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    status: Mapped[PostStatus] = mapped_column(
+        Enum(PostStatus, values_callable=_enum_values, native_enum=False),
+        default=PostStatus.SCHEDULED,
+    )
+    attempts: Mapped[int] = mapped_column(default=0)
+    last_error: Mapped[str | None] = mapped_column(Text)
+    video_path: Mapped[str] = mapped_column(String(1024), default="")
+    caption: Mapped[str] = mapped_column(Text, default="")  # exact text that was posted
+    container_id: Mapped[str | None] = mapped_column(String(64))
+    media_id: Mapped[str | None] = mapped_column(String(64))
+    permalink: Mapped[str | None] = mapped_column(String(512))
+    published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)

@@ -11,7 +11,7 @@ Runs fully locally and free: Python, FFmpeg, faster-whisper and Ollama.
 - [x] Phase 5: rendering (9:16 blur/crop/fit, word-highlight subtitles, hook overlay, loudness, quality checks)
 - [x] Phase 6: Streamlit dashboard (add videos, background tasks, review/edit/approve clips, preview renders)
 - [x] Phase 7: grounded Instagram captions, hashtag filtering, review flags, editable post text
-- [ ] Phase 8: scheduled Instagram publishing
+- [x] Phase 8: scheduled Instagram publishing (queue, worker, retries, duplicate protection, temporary public link)
 - [ ] Phase 9: analytics and recommendations
 
 ## Setup (Windows PowerShell)
@@ -46,6 +46,10 @@ python -m autoreel.cli render <video_id> --all --theme boxed # render every clip
 python -m autoreel.cli process <video_id>                    # transcribe + plan
 python -m autoreel.cli captions <video_id>                   # Instagram captions
 python -m autoreel.cli post-text <clip_id>                   # final caption text
+python -m autoreel.cli ig-connect                            # connect Instagram (see docs/INSTAGRAM_SETUP.md)
+python -m autoreel.cli schedule <video_id>                   # queue ready clips
+python -m autoreel.cli queue                                 # see the queue
+python -m autoreel.cli worker                                # post on schedule
 ```
 Modes: `sequential` (story parts), `highlights` (best moments), `hybrid` (both).
 
@@ -67,6 +71,7 @@ autoreel/
   render/           FFmpeg vertical rendering, ASS subtitles, output checks
   dashboard/        Streamlit app and background task runner
   captions/         grounded captions, hashtag checks, post text
+  publish/          Instagram client, scheduler, worker, temporary public link
 tests/              pytest tests
 data/               videos, database, logs (not committed)
 ```

@@ -133,3 +133,10 @@ def test_caption_can_be_written_and_saved_in_dashboard(planned_video):
     post = get_post(clip_id)
     assert post.caption == "My caption about rice."
     assert post.hashtags == ["rice", "cooking"]
+
+
+def test_publish_page_loads_and_shows_not_connected(app_env):
+    at = AppTest.from_file(APP, default_timeout=60).run()
+    at.sidebar.radio[0].set_value("Publish").run()
+    assert not at.exception
+    assert any("Not connected" in i.value for i in at.info)

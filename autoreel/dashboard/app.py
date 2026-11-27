@@ -36,6 +36,17 @@ from autoreel.ingest import ingest_video  # noqa: E402
 from autoreel.media.tools import MediaError  # noqa: E402
 from autoreel.models import ClipStatus, ProcessingMode  # noqa: E402
 from autoreel.planning.service import latest_plan_clips  # noqa: E402
+from autoreel.publish.account import connect, load_account  # noqa: E402
+from autoreel.publish.instagram import InstagramError  # noqa: E402
+from autoreel.publish.scheduler import (  # noqa: E402
+    ScheduleError,
+    as_local,
+    cancel_post,
+    list_queue,
+    ready_clips,
+    reschedule_post,
+    schedule_clips,
+)
 
 MODE_HELP = {
     "hybrid": "Hybrid: story parts and best moments",
@@ -409,6 +420,108 @@ def page_videos() -> None:
     clip_cards(video)
 
 
+# ---------------------------------------------------------------- Publish
+WORKER_KEY = "__publishing_worker__"
+
+
+def page_publish() -> None:
+    st.header("Publish to Instagram")
+
+    account = load_account()
+    with st.container(border=True):
+        st.subheader("1. Instagram account")
+        if account:
+            st.success(f"Connected to @{account.username}")
+        else:
+            st.info("Not connected yet. Paste your Instagram access token below.")
+        token = st.text_input("Access token", type="password", help="Kept only on this computer.")
+        if token and st.button("Connect"):
+            try:
+                connected = connect(token)
+                notify(f"\u2705 Connected to @{connected.username}")
+                st.rerun()
+            except InstagramError as exc:
+                st.error(str(exc))
+
+    with st.container(border=True):
+        st.subheader("2. Automatic posting")
+        st.caption(
+            f"Posts go out at {settings.publish_times} "
+            f"(max {settings.publish_max_per_day} per day). "
+            "The worker must be running and this laptop switched on."
+        )
+        worker = runner.get(WORKER_KEY)
+        if worker and worker.running:
+            st.success("Worker is running.")
+            st.code(tail(worker.log_path, 8) or "Waiting for the next post...", language=None)
+            if st.button("Stop worker"):
+                runner.stop(WORKER_KEY)
+                st.rerun()
+        else:
+            if st.button("Start worker", type="primary", disabled=account is None):
+                start_task(WORKER_KEY, "Publishing worker", ["worker"])
+                st.rerun()
+
+    with st.container(border=True):
+        st.subheader("3. Add clips to the queue")
+        videos = list_videos()
+        if not videos:
+            st.caption("No videos yet.")
+        else:
+            names = {v.id: f"{v.filename} \u00b7 {v.created}" for v in videos}
+            chosen = st.selectbox("Video", list(names), format_func=names.get, key="pub-video")
+            ready = ready_clips(chosen)
+            st.caption(f"{len(ready)} clip(s) ready (approved + rendered + caption written).")
+            if ready and st.button("Schedule ready clips at the next free times"):
+                try:
+                    outcomes = schedule_clips(chosen)
+                    queued = sum(o.post_id is not None for o in outcomes)
+                    notify(f"\U0001f4c5 {queued} clip(s) added to the queue")
+                    st.rerun()
+                except ScheduleError as exc:
+                    st.error(str(exc))
+
+    st.subheader("Queue")
+    posts = list_queue()
+    if not posts:
+        st.caption("Nothing scheduled yet.")
+    for post in posts:
+        when = as_local(post.published_at or post.scheduled_at)
+        icon = {
+            "published": "\u2705",
+            "failed": "\u26a0\ufe0f",
+            "cancelled": "\u274c",
+            "publishing": "\u23eb",
+        }.get(post.status.value, "\U0001f4c5")
+        with st.container(border=True):
+            st.markdown(
+                f"**{icon} {when:%a %d %b, %H:%M}** \u00b7 {post.title}  \n"
+                f"status: **{post.status.value.upper()}**"
+            )
+            if post.permalink:
+                st.markdown(f"[Open on Instagram]({post.permalink})")
+            if post.last_error and post.status.value != "published":
+                st.caption(f"Note: {post.last_error[:200]}")
+            if post.status.value == "scheduled":
+                c1, c2 = st.columns(2)
+                if c1.button("Cancel", key=f"cancel-{post.id}"):
+                    cancel_post(post.id)
+                    notify("Cancelled")
+                    st.rerun()
+                if c2.button("Post at next check (within 1 min)", key=f"now-{post.id}"):
+                    from datetime import datetime
+
+                    reschedule_post(post.id, datetime.now().astimezone())
+                    notify("Will be posted at the worker's next check")
+                    st.rerun()
+            elif post.status.value in ("failed", "cancelled"):
+                if st.button("Try again", key=f"retry-{post.id}"):
+                    from datetime import datetime
+
+                    reschedule_post(post.id, datetime.now().astimezone())
+                    st.rerun()
+
+
 # ---------------------------------------------------------------- Overview
 def page_overview() -> None:
     st.header("Overview")
@@ -439,11 +552,13 @@ if "notice" in st.session_state:
     st.toast(st.session_state.pop("notice"))
 
 st.sidebar.title("\U0001f3ac AutoReel AI")
-page = st.sidebar.radio("Go to", ["Videos & clips", "Add video", "Overview"])
+page = st.sidebar.radio("Go to", ["Videos & clips", "Add video", "Publish", "Overview"])
 st.sidebar.caption("Local, free, and private: everything runs on this computer.")
 
 if page == "Add video":
     page_add_video()
+elif page == "Publish":
+    page_publish()
 elif page == "Overview":
     page_overview()
 else:

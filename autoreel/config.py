@@ -47,6 +47,18 @@ class Settings(BaseSettings):
     caption_call_to_action: str = "Follow for more!"
     caption_max_hashtags: int = 8  # Instagram allows 30; fewer, relevant tags look less spammy
 
+    # Instagram publishing (Instagram API with Instagram Login)
+    instagram_access_token: str = ""  # keep secret: only in .env, never on GitHub
+    instagram_api_version: str = "v25.0"
+    publish_times: str = "10:00,18:00"  # daily posting times on this computer's clock
+    publish_max_per_day: int = 2
+    publish_share_to_feed: bool = True
+    cloudflared_path: str = "cloudflared"
+
+    @property
+    def secrets_dir(self) -> Path:
+        return self.data_dir / "secrets"
+
     whisper_model: str = "small"
     whisper_compute_type: str = "int8"
     whisper_device: str = "cpu"  # "cpu", "cuda" or "auto"

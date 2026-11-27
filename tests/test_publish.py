@@ -1,0 +1,316 @@
+import io
+import json
+import urllib.error
+import urllib.request
+from datetime import UTC, datetime, time, timedelta
+
+import pytest
+
+from autoreel.captions.service import generate_captions
+from autoreel.database import session_scope
+from autoreel.models import (
+    Clip,
+    ClipStatus,
+    Job,
+    PostStatus,
+    ProcessingMode,
+    Render,
+    ScheduledPost,
+    Video,
+)
+from autoreel.planning.embeddings import TfidfEmbedder
+from autoreel.planning.schema import DurationRules
+from autoreel.planning.service import plan_clips
+from autoreel.publish import publisher
+from autoreel.publish.account import connect, get_client, load_account, save_account
+from autoreel.publish.instagram import InstagramClient, InstagramError
+from autoreel.publish.publisher import dry_run_report, publish_post, recover_stale, run_due
+from autoreel.publish.scheduler import (
+    ScheduleError,
+    cancel_post,
+    free_slots,
+    list_queue,
+    reschedule_post,
+    schedule_clips,
+)
+from autoreel.publish.tunnel import SingleFileServer, local_url_for
+from tests.planning_helpers import COOKING, CRICKET, make_sentences, make_transcript
+
+IST = datetime(2026, 11, 27, 9, 0).astimezone().tzinfo
+
+
+# ------------------------------------------------------------------ helpers
+class FakeInstagram:
+    """Behaves like Instagram: downloads the video from the URL, then publishes."""
+
+    def __init__(self, statuses=("IN_PROGRESS", "FINISHED"), fail=None, used=0):
+        self.statuses = list(statuses)
+        self.fail = fail
+        self.used = used
+        self.downloaded = []
+        self.published = []
+        self.captions = []
+
+    def publishing_limit(self, ig_id):
+        return self.used, 100
+
+    def create_reel(self, ig_id, video_url, caption, share_to_feed):
+        if self.fail:
+            raise self.fail
+        with urllib.request.urlopen(video_url, timeout=10) as response:
+            self.downloaded.append(len(response.read()))
+        self.captions.append(caption)
+        return "container-1"
+
+    def container_status(self, container_id):
+        code = self.statuses.pop(0) if len(self.statuses) > 1 else self.statuses[0]
+        return code, ""
+
+    def publish(self, ig_id, container_id):
+        self.published.append(container_id)
+        return "media-1"
+
+    def media_info(self, media_id):
+        return {"permalink": "https://www.instagram.com/reel/abc/"}
+
+
+@pytest.fixture
+def ready_video(app_env, tmp_path):
+    with session_scope() as session:
+        video = Video(original_filename="talk.mp4", stored_path="talk.mp4", has_audio=True)
+        video.jobs.append(Job(mode=ProcessingMode.SEQUENTIAL))
+        session.add(video)
+        session.flush()
+        vid = video.id
+    transcript = make_transcript(vid, make_sentences(COOKING + CRICKET))
+    folder = app_env.work_dir / vid
+    folder.mkdir(parents=True)
+    (folder / "transcript.json").write_text(transcript.model_dump_json(), encoding="utf-8")
+    plan_clips(
+        vid,
+        ProcessingMode.SEQUENTIAL,
+        rules=DurationRules(min_seconds=10, preferred_seconds=25, max_seconds=40),
+        use_llm=False,
+        use_scenes=False,
+        embedder=TfidfEmbedder(),
+    )
+    with session_scope() as session:
+        for i, clip in enumerate(session.query(Clip).all()):
+            clip.status = ClipStatus.APPROVED
+            mp4 = tmp_path / f"clip{i}.mp4"
+            mp4.write_bytes(b"fake video bytes " * 1000)
+            session.add(
+                Render(
+                    clip_id=clip.id,
+                    video_id=vid,
+                    output_path=str(mp4),
+                    settings_hash="x",
+                    status="done",
+                )
+            )
+    generate_captions(vid, use_llm=False)
+    return vid
+
+
+def _one_post(video_id):
+    outcomes = schedule_clips(video_id, start_at=datetime.now().astimezone() - timedelta(hours=1))
+    return outcomes[0].post_id
+
+
+# ------------------------------------------------------------------ scheduling
+def test_free_slots_respect_times_and_daily_limit():
+    start = datetime(2026, 11, 27, 11, 0, tzinfo=IST)
+    times = [time(10, 0), time(18, 0), time(21, 0)]
+    slots = free_slots(start, times, max_per_day=2, taken=[])
+    first = [next(slots) for _ in range(4)]
+    assert [(s.day, s.hour) for s in first] == [(27, 18), (27, 21), (28, 10), (28, 18)]
+
+
+def test_free_slots_skip_taken_times():
+    start = datetime(2026, 11, 27, 8, 0, tzinfo=IST)
+    taken = [datetime(2026, 11, 27, 10, 0, tzinfo=IST)]
+    slots = free_slots(start, [time(10, 0), time(18, 0)], 2, taken)
+    assert next(slots).hour == 18
+    assert next(slots).day == 28
+
+
+def test_schedule_queues_parts_in_order_and_never_twice(ready_video):
+    outcomes = schedule_clips(ready_video)
+    queued = [o for o in outcomes if o.post_id]
+    assert len(queued) >= 2
+    assert [o.when for o in queued] == sorted(o.when for o in queued)
+    again = schedule_clips(ready_video)
+    assert all(o.post_id is None and "already" in o.skipped_reason for o in again)
+
+
+def test_overlapping_footage_is_not_posted_twice(ready_video):
+    with session_scope() as session:
+        a, b = session.query(Clip).order_by(Clip.part_number).limit(2).all()
+        b.overlaps = [a.id]
+        a_id, b_id = a.id, b.id
+    schedule_clips(ready_video, clip_ids=[a_id])
+    outcome = schedule_clips(ready_video, clip_ids=[b_id])[0]
+    assert outcome.post_id is None and "same footage" in outcome.skipped_reason
+
+
+def test_nothing_ready_gives_clear_error(app_env):
+    with pytest.raises(ScheduleError, match="approved \\+ rendered \\+ caption"):
+        schedule_clips("missing-video")
+
+
+def test_cancel_and_reschedule(ready_video):
+    post_id = schedule_clips(ready_video)[0].post_id
+    cancel_post(post_id)
+    assert list_queue()[0].status == PostStatus.CANCELLED
+    reschedule_post(post_id, datetime(2026, 12, 1, 18, 0).astimezone())
+    assert [p.status for p in list_queue() if p.id == post_id] == [PostStatus.SCHEDULED]
+
+
+# ------------------------------------------------------------------ publishing
+def test_publish_downloads_video_and_saves_permalink(ready_video):
+    post_id = _one_post(ready_video)
+    fake = FakeInstagram()
+    result = publish_post(post_id, fake, "ig1", local_url_for, sleep=lambda s: None)
+
+    assert result.status == "published"
+    assert fake.downloaded == [len(b"fake video bytes " * 1000)]
+    assert "Follow for more!" in fake.captions[0]
+    with session_scope() as session:
+        post = session.get(ScheduledPost, post_id)
+        assert post.status == PostStatus.PUBLISHED
+        assert post.permalink.startswith("https://www.instagram.com/")
+        assert post.caption == fake.captions[0]
+
+
+def test_post_is_never_published_twice(ready_video):
+    post_id = _one_post(ready_video)
+    publish_post(post_id, FakeInstagram(), "ig1", local_url_for, sleep=lambda s: None)
+    fake = FakeInstagram()
+    result = publish_post(post_id, fake, "ig1", local_url_for, sleep=lambda s: None)
+    assert result.status == "skipped" and fake.published == []
+
+
+def test_temporary_problem_retries_then_gives_up(ready_video):
+    post_id = _one_post(ready_video)
+    boom = InstagramError("server busy", transient=True)
+    for expected in ["retry", "retry", "failed"]:
+        with session_scope() as session:
+            session.get(ScheduledPost, post_id).scheduled_at = datetime.now(UTC)
+        result = publish_post(post_id, FakeInstagram(fail=boom), "ig1", local_url_for)
+        assert result.status == expected
+    with session_scope() as session:
+        assert session.get(ScheduledPost, post_id).attempts == 3
+
+
+def test_permanent_problem_fails_immediately(ready_video):
+    post_id = _one_post(ready_video)
+    result = publish_post(
+        post_id, FakeInstagram(statuses=["ERROR"]), "ig1", local_url_for, sleep=lambda s: None
+    )
+    assert result.status == "failed"
+    assert "could not process" in result.message
+
+
+def test_daily_limit_waits_instead_of_failing(ready_video):
+    post_id = _one_post(ready_video)
+    result = publish_post(post_id, FakeInstagram(used=100), "ig1", local_url_for)
+    assert result.status == "retry"
+
+
+def test_run_due_publishes_only_due_posts(ready_video):
+    outcomes = schedule_clips(ready_video)  # future slots
+    assert run_due(FakeInstagram(), "ig1", local_url_for, sleep=lambda s: None) == []
+    with session_scope() as session:
+        session.get(ScheduledPost, outcomes[0].post_id).scheduled_at = datetime.now(UTC)
+    results = run_due(FakeInstagram(), "ig1", local_url_for, sleep=lambda s: None)
+    assert [r.status for r in results] == ["published"]
+
+
+def test_stuck_posts_are_recovered(ready_video):
+    post_id = _one_post(ready_video)
+    with session_scope() as session:
+        post = session.get(ScheduledPost, post_id)
+        post.status = PostStatus.PUBLISHING
+        post.scheduled_at = datetime.now(UTC) - timedelta(hours=2)
+    assert recover_stale() == 1
+    assert [p.status for p in list_queue()][0] == PostStatus.SCHEDULED
+
+
+def test_dry_run_changes_nothing(ready_video):
+    post_id = _one_post(ready_video)
+    report = dry_run_report()
+    assert report and report[0].status == "dry-run"
+    with session_scope() as session:
+        assert session.get(ScheduledPost, post_id).status == PostStatus.SCHEDULED
+
+
+# ------------------------------------------------------------------ account + client
+class FakeClient:
+    refreshed = 0
+
+    def __init__(self, token, version):
+        self.token = token
+
+    def me(self):
+        return {"user_id": "1789", "username": "the.story.loop"}
+
+    def refresh_token(self):
+        FakeClient.refreshed += 1
+        return {"access_token": "new-token"}
+
+
+def test_connect_saves_account_and_refreshes_old_token(app_env):
+    account = connect("tok", client_cls=FakeClient)
+    assert account.username == "the.story.loop"
+    assert load_account().user_id == "1789"
+    account.saved_at = datetime.now(UTC) - timedelta(days=8)
+    save_account(account)
+    client, refreshed = get_client(client_cls=FakeClient)
+    assert refreshed.access_token == "new-token" and client.token == "new-token"
+
+
+def test_instagram_errors_are_classified():
+    def http_error(status, body):
+        return urllib.error.HTTPError("u", status, "x", {}, io.BytesIO(json.dumps(body).encode()))
+
+    busy = InstagramClient._error_from(http_error(500, {"error": {"code": 2, "message": "Busy"}}))
+    assert busy.transient
+    bad = InstagramClient._error_from(
+        http_error(400, {"error": {"code": 190, "message": "Invalid token"}})
+    )
+    assert not bad.transient and "Invalid token" in str(bad)
+
+
+def test_missing_token_is_explained():
+    with pytest.raises(InstagramError, match="Connect your account"):
+        InstagramClient("")
+
+
+# ------------------------------------------------------------------ file server
+def test_file_server_serves_only_the_secret_path_and_supports_ranges(tmp_path):
+    video = tmp_path / "clip.mp4"
+    video.write_bytes(bytes(range(256)) * 10)
+    server = SingleFileServer(video)
+    port = server.start()
+    try:
+        base = f"http://127.0.0.1:{port}"
+        with urllib.request.urlopen(base + server.url_path) as r:
+            assert r.read() == video.read_bytes()
+        req = urllib.request.Request(base + server.url_path, headers={"Range": "bytes=10-19"})
+        with urllib.request.urlopen(req) as r:
+            assert r.status == 206 and r.read() == video.read_bytes()[10:20]
+        with pytest.raises(urllib.error.HTTPError):
+            urllib.request.urlopen(base + "/clip.mp4")
+    finally:
+        server.stop()
+
+
+def test_publisher_module_constants_are_sane():
+    assert publisher.MAX_ATTEMPTS >= 2
+
+
+def test_chosen_time_is_used_exactly_even_with_seconds(ready_video):
+    chosen = datetime.now().astimezone().replace(second=47) - timedelta(minutes=5)
+    outcomes = schedule_clips(ready_video, start_at=chosen)
+    assert outcomes[0].when == chosen.replace(second=0, microsecond=0)
+    assert outcomes[1].when > outcomes[0].when  # the rest go to the next free slots

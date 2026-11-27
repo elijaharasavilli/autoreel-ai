@@ -4,6 +4,7 @@ import argparse
 import os
 import sys
 import time
+from pathlib import Path
 
 # Hide a harmless Hugging Face warning about symlinks on Windows.
 os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
@@ -19,6 +20,19 @@ from autoreel.media.tools import MediaError
 from autoreel.models import Clip, ClipStatus, Job, ProcessingMode, Video
 from autoreel.planning.schema import DurationRules, PlanningError
 from autoreel.planning.service import latest_plan_clips, plan_clips, rules_from_settings
+from autoreel.publish.account import connect, get_client, load_account
+from autoreel.publish.instagram import InstagramError
+from autoreel.publish.publisher import dry_run_report, publish_post
+from autoreel.publish.scheduler import (
+    ScheduleError,
+    as_local,
+    cancel_post,
+    list_queue,
+    reschedule_post,
+    schedule_clips,
+)
+from autoreel.publish.tunnel import TunnelError, public_url_for
+from autoreel.publish.worker import worker_loop
 from autoreel.render.service import render_clips
 from autoreel.render.settings import settings_from_config
 from autoreel.transcription.export import format_timestamp
@@ -352,6 +366,132 @@ def cmd_post_text(args: argparse.Namespace) -> int:
     return 0
 
 
+def _parse_local_time(text: str):
+    from datetime import datetime
+
+    try:
+        return datetime.strptime(text, "%Y-%m-%d %H:%M").astimezone()
+    except ValueError as exc:
+        raise ScheduleError('Use the format "YYYY-MM-DD HH:MM", e.g. "2026-11-28 18:00"') from exc
+
+
+def cmd_ig_connect(args: argparse.Namespace) -> int:
+    try:
+        account = connect(args.token)
+        client, _ = get_client()
+        used, total = client.publishing_limit(account.user_id)
+    except InstagramError as exc:
+        print(f"[ERROR] {exc}")
+        return 1
+    print(f"Connected to @{account.username} (account ID {account.user_id})")
+    print(f"Posts published through the API in the last 24 h: {used}/{total}")
+    return 0
+
+
+def cmd_tunnel_test(args: argparse.Namespace) -> int:
+    import urllib.request
+
+    path = Path(args.file)
+    if not path.exists():
+        print(f"[ERROR] File not found: {path}")
+        return 1
+    print("Starting a temporary public link (10-30 seconds)...")
+    try:
+        with public_url_for(path, get_settings().cloudflared_path) as url:
+            with urllib.request.urlopen(url, timeout=60) as response:
+                size = len(response.read())
+            print(f"Public link worked: downloaded {size} of {path.stat().st_size} bytes.")
+    except (TunnelError, OSError) as exc:
+        print(f"[ERROR] {exc}")
+        return 1
+    print("The link is closed again. Publishing will work the same way.")
+    return 0
+
+
+def cmd_schedule(args: argparse.Namespace) -> int:
+    try:
+        start = _parse_local_time(args.at) if args.at else None
+        outcomes = schedule_clips(args.video_id, clip_ids=args.clip or None, start_at=start)
+    except ScheduleError as exc:
+        print(f"[ERROR] {exc}")
+        return 1
+    for o in outcomes:
+        if o.post_id:
+            print(f"[QUEUED] {o.when:%a %d %b %H:%M}  {o.title}")
+        else:
+            print(f"[SKIP]   {o.title}  ({o.skipped_reason})")
+    print("\nKeep the worker running to post on time: python -m autoreel.cli worker")
+    return 0
+
+
+def cmd_queue(args: argparse.Namespace) -> int:
+    posts = list_queue(include_done=not args.waiting)
+    if not posts:
+        print("The queue is empty.")
+        return 0
+    for p in posts:
+        when = as_local(p.published_at or p.scheduled_at)
+        print(f"{when:%a %d %b %H:%M}  [{p.status.value:<10}] {p.title[:50]}  ({p.id})")
+        if p.permalink:
+            print(f"      {p.permalink}")
+        if p.last_error and p.status.value != "published":
+            print(f"      note: {p.last_error[:150]}")
+    return 0
+
+
+def cmd_cancel(args: argparse.Namespace) -> int:
+    try:
+        cancel_post(args.post_id)
+    except ScheduleError as exc:
+        print(f"[ERROR] {exc}")
+        return 1
+    print("Cancelled.")
+    return 0
+
+
+def cmd_reschedule(args: argparse.Namespace) -> int:
+    try:
+        reschedule_post(args.post_id, _parse_local_time(args.at))
+    except ScheduleError as exc:
+        print(f"[ERROR] {exc}")
+        return 1
+    print(f"Moved to {args.at}.")
+    return 0
+
+
+def cmd_publish_now(args: argparse.Namespace) -> int:
+    from datetime import datetime
+
+    try:
+        reschedule_post(args.post_id, datetime.now().astimezone())
+        client, account = get_client()
+    except (ScheduleError, InstagramError) as exc:
+        print(f"[ERROR] {exc}")
+        return 1
+    print("Publishing now (Instagram needs 1-5 minutes to process the video)...")
+    result = publish_post(args.post_id, client, account.user_id)
+    print(f"[{result.status.upper()}] {result.title} {result.permalink or result.message}")
+    return 0 if result.status == "published" else 1
+
+
+def cmd_worker(args: argparse.Namespace) -> int:
+    if args.dry_run:
+        results = dry_run_report()
+        if not results:
+            print("Nothing is due right now.")
+        for r in results:
+            print(f"[{r.status.upper()}] {r.title}: {r.message}")
+        return 0
+    if load_account() is None:
+        print("[ERROR] Instagram is not connected. Run: python -m autoreel.cli ig-connect")
+        return 1
+    try:
+        worker_loop(interval=args.interval, once=args.once, printer=lambda m: print(m, flush=True))
+    except KeyboardInterrupt:
+        print("\nWorker stopped.")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="autoreel", description="AutoReel AI command line")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -446,6 +586,45 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("post-text", help="show the full caption that will be posted")
     p.add_argument("clip_id")
     p.set_defaults(func=cmd_post_text)
+
+    p = sub.add_parser("ig-connect", help="connect your Instagram account (token from .env)")
+    p.add_argument("--token", help="paste a token instead of reading it from .env")
+    p.set_defaults(func=cmd_ig_connect)
+
+    p = sub.add_parser("tunnel-test", help="check the temporary public link works")
+    p.add_argument("file", help="any rendered MP4")
+    p.set_defaults(func=cmd_tunnel_test)
+
+    p = sub.add_parser("schedule", help="queue approved, rendered, captioned clips")
+    p.add_argument("video_id")
+    p.add_argument("--clip", action="append", help="only this clip ID (can repeat)")
+    p.add_argument(
+        "--at", help='first post time, e.g. "2026-11-28 18:00" (default: next free slot)'
+    )
+    p.set_defaults(func=cmd_schedule)
+
+    p = sub.add_parser("queue", help="show scheduled and published posts")
+    p.add_argument("--waiting", action="store_true", help="only posts not yet published")
+    p.set_defaults(func=cmd_queue)
+
+    p = sub.add_parser("cancel", help="cancel a scheduled post")
+    p.add_argument("post_id")
+    p.set_defaults(func=cmd_cancel)
+
+    p = sub.add_parser("reschedule", help="move a post to another time")
+    p.add_argument("post_id")
+    p.add_argument("--at", required=True, help='"YYYY-MM-DD HH:MM"')
+    p.set_defaults(func=cmd_reschedule)
+
+    p = sub.add_parser("publish-now", help="post one queued clip immediately")
+    p.add_argument("post_id")
+    p.set_defaults(func=cmd_publish_now)
+
+    p = sub.add_parser("worker", help="keep running and post on schedule")
+    p.add_argument("--interval", type=float, default=60, help="seconds between checks")
+    p.add_argument("--once", action="store_true", help="check one time and exit")
+    p.add_argument("--dry-run", action="store_true", help="check due posts without posting")
+    p.set_defaults(func=cmd_worker)
     return parser
 
 
