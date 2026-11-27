@@ -4,7 +4,7 @@ import enum
 import uuid
 from datetime import UTC, datetime
 
-from sqlalchemy import DateTime, Enum, Float, ForeignKey, String, Text
+from sqlalchemy import JSON, DateTime, Enum, Float, ForeignKey, String, Text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from autoreel.database import Base
@@ -41,17 +41,23 @@ class Video(Base):
 
     id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
     original_filename: Mapped[str] = mapped_column(String(512))
-    stored_path: Mapped[str] = mapped_column(String(1024))
+    source_path: Mapped[str | None] = mapped_column(String(1024))  # where it came from
+    stored_path: Mapped[str] = mapped_column(String(1024))  # file the app works on
 
-    # Filled in later by FFprobe (Phase 2)
+    # Filled by FFprobe during ingest
+    format_name: Mapped[str | None] = mapped_column(String(128))
     duration_seconds: Mapped[float | None]
-    width: Mapped[int | None]
-    height: Mapped[int | None]
+    width: Mapped[int | None]  # display width (after rotation)
+    height: Mapped[int | None]  # display height (after rotation)
+    rotation: Mapped[int] = mapped_column(default=0)
     fps: Mapped[float | None]
+    is_variable_frame_rate: Mapped[bool] = mapped_column(default=False)
     video_codec: Mapped[str | None] = mapped_column(String(64))
     audio_codec: Mapped[str | None] = mapped_column(String(64))
+    audio_track_count: Mapped[int] = mapped_column(default=0)
     has_audio: Mapped[bool] = mapped_column(default=False)
     file_size_bytes: Mapped[int | None]
+    validation_warnings: Mapped[list[str]] = mapped_column(JSON, default=list)
 
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 

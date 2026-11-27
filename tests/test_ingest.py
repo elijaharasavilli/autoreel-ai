@@ -1,0 +1,56 @@
+import wave
+
+import pytest
+
+from autoreel.database import session_scope
+from autoreel.ingest import ingest_video
+from autoreel.media.audio import extract_audio
+from autoreel.media.tools import MediaError
+from autoreel.models import Job, JobStatus, ProcessingMode, Video
+from tests.conftest import make_test_video, needs_ffmpeg
+
+pytestmark = needs_ffmpeg
+
+
+def test_ingest_copies_video_and_creates_job(app_env, tmp_path):
+    source = make_test_video(tmp_path / "talk.mp4")
+    result = ingest_video(source, mode=ProcessingMode.SEQUENTIAL)
+
+    assert source.exists()  # original is preserved
+    assert result.stored_path.exists()
+    assert result.stored_path.parent == app_env.uploads_dir
+
+    with session_scope() as session:
+        video = session.get(Video, result.video_id)
+        assert video.original_filename == "talk.mp4"
+        assert video.has_audio
+        job = session.query(Job).one()
+        assert job.mode == ProcessingMode.SEQUENTIAL
+        assert job.status == JobStatus.PENDING
+
+
+def test_ingest_without_copy_uses_original(app_env, tmp_path):
+    source = make_test_video(tmp_path / "big.mp4")
+    result = ingest_video(source, copy=False)
+    assert result.stored_path == source.resolve()
+    assert result.job_id is None
+    assert not any(app_env.uploads_dir.iterdir())
+
+
+def test_extract_audio_is_16khz_mono(tmp_path):
+    source = make_test_video(tmp_path / "talk.mp4", seconds=2)
+    wav_path = extract_audio(source, tmp_path / "out" / "audio.wav")
+
+    with wave.open(str(wav_path)) as wav:
+        assert wav.getframerate() == 16000
+        assert wav.getnchannels() == 1
+        assert wav.getnframes() / 16000 == pytest.approx(2.0, abs=0.2)
+
+
+def test_extract_audio_fails_cleanly_without_audio(tmp_path):
+    source = make_test_video(tmp_path / "silent.mp4", audio=False)
+    output = tmp_path / "audio.wav"
+    with pytest.raises(MediaError):
+        extract_audio(source, output)
+    assert not output.exists()
+    assert not (tmp_path / "audio.partial.wav").exists()

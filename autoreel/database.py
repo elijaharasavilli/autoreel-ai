@@ -62,6 +62,15 @@ def session_scope() -> Iterator[Session]:
         session.close()
 
 
+def reset_engine() -> None:
+    """Close the current engine so the next call uses fresh settings (used by tests)."""
+    global _engine, _session_factory
+    if _engine is not None:
+        _engine.dispose()
+    _engine = None
+    _session_factory = None
+
+
 def init_db() -> None:
     """Create all tables that do not exist yet."""
     from autoreel import models  # noqa: F401  (import registers the tables)
