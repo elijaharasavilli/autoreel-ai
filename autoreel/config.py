@@ -22,6 +22,14 @@ class Settings(BaseSettings):
 
     ollama_url: str = "http://localhost:11434"
     ollama_model: str = "qwen3.5:2b"
+    embedding_model: str = "nomic-embed-text"  # optional, improves topic detection
+    llm_timeout_seconds: float = 240.0
+
+    # Clip duration rules in seconds (Mode A/B/C all respect these)
+    clip_min_seconds: float = 30.0
+    clip_preferred_seconds: float = 60.0
+    clip_max_seconds: float = 90.0
+    clip_hard_max_seconds: float = 180.0  # platform limit, never exceeded by planning
 
     whisper_model: str = "small"
     whisper_compute_type: str = "int8"

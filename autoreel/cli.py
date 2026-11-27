@@ -15,7 +15,9 @@ from autoreel.logging_setup import setup_logging
 from autoreel.media.audio import extract_audio
 from autoreel.media.probe import VideoInfo, check_video, probe_video
 from autoreel.media.tools import MediaError
-from autoreel.models import ProcessingMode, Video
+from autoreel.models import Clip, ClipStatus, Job, ProcessingMode, Video
+from autoreel.planning.schema import DurationRules, PlanningError
+from autoreel.planning.service import latest_plan_clips, plan_clips, rules_from_settings
 from autoreel.transcription.export import format_timestamp
 from autoreel.transcription.service import load_transcript, transcribe_video
 
@@ -110,7 +112,8 @@ class ProgressPrinter:
         if 0.02 < fraction < 1:
             remaining = elapsed * (1 - fraction) / fraction
             eta = f" | about {fmt_duration(remaining)} left"
-        sys.stdout.write(f"\r  Transcribing: {fraction * 100:5.1f}%{eta}      ")
+        line = f"  Transcribing: {fraction * 100:5.1f}%{eta}"
+        sys.stdout.write("\r" + line.ljust(60))
         sys.stdout.flush()
 
 
@@ -155,6 +158,101 @@ def cmd_transcript(args: argparse.Namespace) -> int:
     return 0
 
 
+def _job_mode(video_id: str) -> ProcessingMode:
+    with session_scope() as session:
+        job = (
+            session.query(Job).filter_by(video_id=video_id).order_by(Job.created_at.desc()).first()
+        )
+        return job.mode if job else ProcessingMode.HYBRID
+
+
+def print_clips(clips, details: bool = False) -> None:
+    ordered = sorted(clips, key=lambda c: (c.kind != "sequential", c.part_number or 0, c.rank or 0))
+    for c in ordered:
+        label = f"Part {c.part_number}" if c.kind == "sequential" else f"Top {c.rank}"
+        span = f"{fmt_duration(c.start)}-{fmt_duration(c.end)}"
+        status = getattr(c, "status", None)
+        status_text = f" [{status.value}]" if status else ""
+        print(
+            f"\n{label:<8} {span}  ({c.duration:.0f}s)  score {c.engagement_score:.0f}{status_text}"
+        )
+        print(f"  Title : {c.title}")
+        print(f"  Hook  : {c.hook}")
+        print(f"  Topic : {c.topic}")
+        if c.quality_flags:
+            print(f"  Flags : {', '.join(c.quality_flags)}")
+        print(f"  ID    : {c.id}")
+        if details:
+            print(f"  Summary: {c.summary}")
+            for line in c.explanation:
+                print(f"    - {line}")
+
+
+def cmd_plan(args: argparse.Namespace) -> int:
+    settings = get_settings()
+    mode = ProcessingMode(args.mode) if args.mode else _job_mode(args.video_id)
+    base = rules_from_settings(settings)
+    try:
+        rules = DurationRules(
+            min_seconds=args.min or base.min_seconds,
+            preferred_seconds=args.preferred or base.preferred_seconds,
+            max_seconds=args.max or base.max_seconds,
+            hard_max_seconds=base.hard_max_seconds,
+        )
+    except ValueError as exc:
+        print(f"[ERROR] {exc}")
+        return 1
+
+    print(
+        f"Planning clips (mode: {mode.value}, {rules.min_seconds:.0f}-{rules.max_seconds:.0f}s, "
+        f"preferred {rules.preferred_seconds:.0f}s)"
+    )
+    try:
+        result = plan_clips(
+            args.video_id,
+            mode,
+            rules=rules,
+            max_clips=args.max_clips,
+            use_llm=not args.no_llm,
+            use_scenes=not args.no_scenes,
+            on_status=lambda msg: print("  " + msg),
+        )
+    except PlanningError as exc:
+        print(f"[ERROR] {exc}")
+        return 1
+
+    for warning in result.warnings:
+        print(f"  [WARN] {warning}")
+    print(
+        f"\n{len(result.clips)} clips planned (topics: {result.embedder}, "
+        f"titles: {result.llm_model or 'simple rules'})"
+    )
+    print_clips(result.clips, details=args.details)
+    print("\nApprove or reject with: python -m autoreel.cli clip-status <clip_id> approved")
+    return 0
+
+
+def cmd_clips(args: argparse.Namespace) -> int:
+    plan, clips = latest_plan_clips(args.video_id)
+    if plan is None:
+        print(f"No clip plan yet. Run: python -m autoreel.cli plan {args.video_id}")
+        return 1
+    print(f"Plan {plan.id} (mode: {plan.mode.value}, {len(clips)} clips)")
+    print_clips(clips, details=args.details)
+    return 0
+
+
+def cmd_clip_status(args: argparse.Namespace) -> int:
+    with session_scope() as session:
+        clip = session.get(Clip, args.clip_id)
+        if clip is None:
+            print(f"No clip with ID {args.clip_id}")
+            return 1
+        clip.status = ClipStatus(args.status)
+        print(f"Clip '{clip.title}' is now {clip.status.value}.")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="autoreel", description="AutoReel AI command line")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -195,6 +293,28 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("video_id")
     p.add_argument("--limit", type=int, default=20, help="sentences to show (0 = all)")
     p.set_defaults(func=cmd_transcript)
+
+    p = sub.add_parser("plan", help="find the best clips in a transcribed video")
+    p.add_argument("video_id")
+    p.add_argument("--mode", choices=[m.value for m in ProcessingMode], help="default: job mode")
+    p.add_argument("--min", type=float, help="shortest clip in seconds")
+    p.add_argument("--preferred", type=float, help="ideal clip length in seconds")
+    p.add_argument("--max", type=float, help="longest clip in seconds")
+    p.add_argument("--max-clips", type=int, help="how many highlights to pick")
+    p.add_argument("--no-llm", action="store_true", help="skip AI titles (faster)")
+    p.add_argument("--no-scenes", action="store_true", help="skip visual scene detection")
+    p.add_argument("--details", action="store_true", help="show score explanations")
+    p.set_defaults(func=cmd_plan)
+
+    p = sub.add_parser("clips", help="show the latest clip plan")
+    p.add_argument("video_id")
+    p.add_argument("--details", action="store_true")
+    p.set_defaults(func=cmd_clips)
+
+    p = sub.add_parser("clip-status", help="approve or reject a planned clip")
+    p.add_argument("clip_id")
+    p.add_argument("status", choices=[s.value for s in ClipStatus])
+    p.set_defaults(func=cmd_clip_status)
     return parser
 
 

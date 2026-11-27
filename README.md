@@ -7,7 +7,7 @@ Runs fully locally and free: Python, FFmpeg, faster-whisper and Ollama.
 - [x] Phase 1: project setup, config, database, logging, environment check
 - [x] Phase 2: video ingest, FFprobe validation, audio extraction
 - [x] Phase 3: transcription (faster-whisper) with resume, cache, SRT/VTT/TXT/JSON
-- [ ] Phase 4: smart clip planning
+- [x] Phase 4: script-aware clip planning (3 modes, explainable scores, local LLM titles)
 - [ ] Phase 5: rendering (9:16, subtitles)
 - [ ] Phase 6: Streamlit dashboard
 
@@ -29,6 +29,9 @@ python -m autoreel.cli list                                  # see videos and jo
 python -m autoreel.cli extract-audio <video_id>              # 16 kHz mono WAV
 python -m autoreel.cli transcribe <video_id>                 # speech to text
 python -m autoreel.cli transcript <video_id>                 # show sentences
+python -m autoreel.cli plan <video_id> --mode hybrid         # plan clips
+python -m autoreel.cli clips <video_id> --details            # review the plan
+python -m autoreel.cli clip-status <clip_id> approved        # approve / reject
 ```
 Modes: `sequential` (story parts), `highlights` (best moments), `hybrid` (both).
 
@@ -45,6 +48,8 @@ autoreel/
   media/            FFprobe metadata and audio extraction
   transcription/    faster-whisper engine, sentences, exports
   jobs.py           job status updates
+  planning/         topic boundaries, Mode A/B/C clip selection, scoring
+  llm/              local Ollama client (titles, embeddings)
 tests/              pytest tests
 data/               videos, database, logs (not committed)
 ```

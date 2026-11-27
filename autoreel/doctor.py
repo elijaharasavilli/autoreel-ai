@@ -57,7 +57,7 @@ def check_ollama(url: str, model: str) -> None:
         return
 
     names = [m.get("name", "") for m in data.get("models", [])]
-    if model in names:
+    if any(n == model or n == f"{model}:latest" for n in names):
         report("OK", "Ollama", f"running, model '{model}' available")
     else:
         found = ", ".join(names) or "none"
@@ -76,6 +76,19 @@ def check_whisper(settings) -> None:
         report("OK", "Whisper", detail)
 
 
+def check_embeddings(settings) -> None:
+    from autoreel.llm.ollama import OllamaClient
+
+    if OllamaClient(settings).has_model(settings.embedding_model):
+        report("OK", "Embeddings", f"'{settings.embedding_model}' available")
+    else:
+        report(
+            "WARN",
+            "Embeddings",
+            f"optional - better topic detection: ollama pull {settings.embedding_model}",
+        )
+
+
 def check_disk(settings) -> None:
     settings.ensure_dirs()
     free_gb = shutil.disk_usage(settings.data_dir).free / 1024**3
@@ -92,6 +105,7 @@ def main() -> int:
     check_tool("ffprobe")
     check_ollama(settings.ollama_url, settings.ollama_model)
     check_whisper(settings)
+    check_embeddings(settings)
     check_disk(settings)
 
     try:

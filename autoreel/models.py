@@ -24,6 +24,12 @@ class ProcessingMode(enum.StrEnum):
     HYBRID = "hybrid"  # Mode C: both
 
 
+class ClipStatus(enum.StrEnum):
+    PROPOSED = "proposed"  # planned by the AI, waiting for you
+    APPROVED = "approved"
+    REJECTED = "rejected"
+
+
 class JobStatus(enum.StrEnum):
     PENDING = "pending"
     RUNNING = "running"
@@ -104,3 +110,54 @@ class TranscriptRecord(Base):
     word_count: Mapped[int] = mapped_column(default=0)
     processing_seconds: Mapped[float] = mapped_column(Float, default=0.0)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class ClipPlan(Base):
+    """One run of the clip planner for a video. Newest plan is the active one."""
+
+    __tablename__ = "clip_plans"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
+    video_id: Mapped[str] = mapped_column(ForeignKey("videos.id", ondelete="CASCADE"))
+    mode: Mapped[ProcessingMode] = mapped_column(
+        Enum(ProcessingMode, values_callable=_enum_values, native_enum=False)
+    )
+    rules: Mapped[dict] = mapped_column(JSON, default=dict)
+    embedder: Mapped[str] = mapped_column(String(128))
+    llm_model: Mapped[str | None] = mapped_column(String(128))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+    clips: Mapped[list["Clip"]] = relationship(
+        back_populates="plan", cascade="all, delete-orphan", order_by="Clip.start"
+    )
+
+
+class Clip(Base):
+    __tablename__ = "clips"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
+    plan_id: Mapped[str] = mapped_column(ForeignKey("clip_plans.id", ondelete="CASCADE"))
+    video_id: Mapped[str] = mapped_column(ForeignKey("videos.id", ondelete="CASCADE"))
+    kind: Mapped[str] = mapped_column(String(16))  # "sequential" or "highlight"
+    part_number: Mapped[int | None]  # Part 1, Part 2... for sequential clips
+    rank: Mapped[int | None]  # 1 = best highlight
+    start: Mapped[float]
+    end: Mapped[float]
+    duration: Mapped[float]
+    title: Mapped[str] = mapped_column(String(200), default="")
+    hook: Mapped[str] = mapped_column(Text, default="")
+    topic: Mapped[str] = mapped_column(String(100), default="")
+    summary: Mapped[str] = mapped_column(Text, default="")
+    transcript_text: Mapped[str] = mapped_column(Text, default="")
+    engagement_score: Mapped[float] = mapped_column(Float, default=0.0)
+    confidence: Mapped[float] = mapped_column(Float, default=0.0)
+    explanation: Mapped[list[str]] = mapped_column(JSON, default=list)
+    quality_flags: Mapped[list[str]] = mapped_column(JSON, default=list)
+    overlaps: Mapped[list[str]] = mapped_column(JSON, default=list)  # ids of clips sharing time
+    status: Mapped[ClipStatus] = mapped_column(
+        Enum(ClipStatus, values_callable=_enum_values, native_enum=False),
+        default=ClipStatus.PROPOSED,
+    )
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+    plan: Mapped[ClipPlan] = relationship(back_populates="clips")

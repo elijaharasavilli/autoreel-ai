@@ -35,6 +35,6 @@ def setup_logging(settings: Settings | None = None) -> None:
     root.addHandler(log_file)
 
     # Libraries that are too chatty at INFO level
-    for noisy in ("httpx", "httpcore", "huggingface_hub", "faster_whisper", "urllib3"):
+    for noisy in ("httpx", "httpx2", "httpcore", "huggingface_hub", "faster_whisper", "urllib3"):
         logging.getLogger(noisy).setLevel(logging.WARNING)
     _configured = True
