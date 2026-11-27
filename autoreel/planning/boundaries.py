@@ -58,6 +58,18 @@ def starts_with_continuation(text: str) -> bool:
     return text.strip().lower().startswith(CONTINUATION_STARTS)
 
 
+def starts_mid_thought(text: str) -> bool:
+    """True for 'And then...' or for text that begins with a lowercase letter.
+
+    Lowercase starts usually mean Whisper wrote fast speech without full stops
+    and the sentence was split from a longer run.
+    """
+    if starts_with_continuation(text):
+        return True
+    first_letter = next((ch for ch in text.strip() if ch.isalpha()), "")
+    return first_letter.islower()
+
+
 def window_similarities(vectors: np.ndarray, window: int = 2) -> np.ndarray:
     """Similarity of the sentences before each gap vs. the sentences after it."""
     n = len(vectors)

@@ -161,3 +161,46 @@ class Clip(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
     plan: Mapped[ClipPlan] = relationship(back_populates="clips")
+
+
+class Render(Base):
+    """A finished (or failed) vertical video file for one clip."""
+
+    __tablename__ = "renders"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
+    clip_id: Mapped[str] = mapped_column(ForeignKey("clips.id", ondelete="CASCADE"))
+    video_id: Mapped[str] = mapped_column(ForeignKey("videos.id", ondelete="CASCADE"))
+    output_path: Mapped[str] = mapped_column(String(1024))
+    settings_hash: Mapped[str] = mapped_column(String(16))
+    settings: Mapped[dict] = mapped_column(JSON, default=dict)
+    status: Mapped[str] = mapped_column(String(16))  # "done" or "failed"
+    width: Mapped[int | None]
+    height: Mapped[int | None]
+    duration: Mapped[float | None]
+    file_size_bytes: Mapped[int | None]
+    checks: Mapped[list[str]] = mapped_column(JSON, default=list)
+    error: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class PostMetadata(Base):
+    """Instagram text for one clip: caption, hashtags and more. You can edit it."""
+
+    __tablename__ = "post_metadata"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
+    clip_id: Mapped[str] = mapped_column(ForeignKey("clips.id", ondelete="CASCADE"), unique=True)
+    caption: Mapped[str] = mapped_column(Text, default="")
+    hashtags: Mapped[list[str]] = mapped_column(JSON, default=list)
+    call_to_action: Mapped[str] = mapped_column(String(200), default="")
+    category: Mapped[str] = mapped_column(String(40), default="Other")
+    description: Mapped[str] = mapped_column(Text, default="")
+    thumbnail_text: Mapped[str] = mapped_column(String(100), default="")
+    episode_label: Mapped[str] = mapped_column(String(40), default="")
+    review_flags: Mapped[list[str]] = mapped_column(JSON, default=list)
+    generated_by: Mapped[str] = mapped_column(String(128), default="")
+    edited_by_user: Mapped[bool] = mapped_column(default=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, onupdate=utcnow
+    )

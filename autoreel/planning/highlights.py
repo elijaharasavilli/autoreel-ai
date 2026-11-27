@@ -4,7 +4,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from autoreel.planning.boundaries import starts_with_continuation
+from autoreel.planning.boundaries import starts_mid_thought
 from autoreel.planning.scoring import PlanContext, score_clip
 
 MIN_START_STRENGTH = 0.2  # a highlight should begin at a reasonable cut point
@@ -27,7 +27,7 @@ def generate_candidates(ctx: PlanContext) -> list[Candidate]:
     for first in range(ctx.count):
         if first > 0 and (
             ctx.cut_before(first) < MIN_START_STRENGTH
-            or starts_with_continuation(ctx.sentences[first].text)
+            or (starts_mid_thought(ctx.sentences[first].text) and ctx.cut_before(first) < 0.5)
         ):
             continue
         for last in range(first, ctx.count):

@@ -8,8 +8,11 @@ Runs fully locally and free: Python, FFmpeg, faster-whisper and Ollama.
 - [x] Phase 2: video ingest, FFprobe validation, audio extraction
 - [x] Phase 3: transcription (faster-whisper) with resume, cache, SRT/VTT/TXT/JSON
 - [x] Phase 4: script-aware clip planning (3 modes, explainable scores, local LLM titles)
-- [ ] Phase 5: rendering (9:16, subtitles)
-- [ ] Phase 6: Streamlit dashboard
+- [x] Phase 5: rendering (9:16 blur/crop/fit, word-highlight subtitles, hook overlay, loudness, quality checks)
+- [x] Phase 6: Streamlit dashboard (add videos, background tasks, review/edit/approve clips, preview renders)
+- [x] Phase 7: grounded Instagram captions, hashtag filtering, review flags, editable post text
+- [ ] Phase 8: scheduled Instagram publishing
+- [ ] Phase 9: analytics and recommendations
 
 ## Setup (Windows PowerShell)
 ```powershell
@@ -21,7 +24,13 @@ python -m autoreel.doctor
 pytest
 ```
 
-## Usage
+## Dashboard
+```powershell
+python -m streamlit run autoreel/dashboard/app.py
+```
+Opens in your browser at http://localhost:8501.
+
+## Command line
 ```powershell
 python -m autoreel.cli probe "E:\Videos\talk.mp4"           # check a video
 python -m autoreel.cli ingest "E:\Videos\talk.mp4" --mode hybrid
@@ -32,6 +41,11 @@ python -m autoreel.cli transcript <video_id>                 # show sentences
 python -m autoreel.cli plan <video_id> --mode hybrid         # plan clips
 python -m autoreel.cli clips <video_id> --details            # review the plan
 python -m autoreel.cli clip-status <clip_id> approved        # approve / reject
+python -m autoreel.cli render <video_id>                     # render approved clips
+python -m autoreel.cli render <video_id> --all --theme boxed # render every clip
+python -m autoreel.cli process <video_id>                    # transcribe + plan
+python -m autoreel.cli captions <video_id>                   # Instagram captions
+python -m autoreel.cli post-text <clip_id>                   # final caption text
 ```
 Modes: `sequential` (story parts), `highlights` (best moments), `hybrid` (both).
 
@@ -50,6 +64,9 @@ autoreel/
   jobs.py           job status updates
   planning/         topic boundaries, Mode A/B/C clip selection, scoring
   llm/              local Ollama client (titles, embeddings)
+  render/           FFmpeg vertical rendering, ASS subtitles, output checks
+  dashboard/        Streamlit app and background task runner
+  captions/         grounded captions, hashtag checks, post text
 tests/              pytest tests
 data/               videos, database, logs (not committed)
 ```

@@ -8,6 +8,7 @@ import time
 # Hide a harmless Hugging Face warning about symlinks on Windows.
 os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
 
+from autoreel.captions.service import CaptionError, final_caption, generate_captions, get_post
 from autoreel.config import get_settings
 from autoreel.database import init_db, session_scope
 from autoreel.ingest import ingest_video
@@ -18,6 +19,8 @@ from autoreel.media.tools import MediaError
 from autoreel.models import Clip, ClipStatus, Job, ProcessingMode, Video
 from autoreel.planning.schema import DurationRules, PlanningError
 from autoreel.planning.service import latest_plan_clips, plan_clips, rules_from_settings
+from autoreel.render.service import render_clips
+from autoreel.render.settings import settings_from_config
 from autoreel.transcription.export import format_timestamp
 from autoreel.transcription.service import load_transcript, transcribe_video
 
@@ -253,6 +256,102 @@ def cmd_clip_status(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_render(args: argparse.Namespace) -> int:
+    rs = settings_from_config(
+        layout=args.layout,
+        theme=args.theme,
+        show_hook=False if args.no_hook else None,
+        preset=args.preset,
+    )
+    print(f"Rendering {rs.width}x{rs.height} (layout: {rs.layout}, subtitles: {rs.theme})")
+
+    def progress(index: int, total: int, title: str, fraction: float) -> None:
+        line = f"  [{index}/{total}] {title[:45]}  {fraction * 100:5.1f}%"
+        sys.stdout.write("\r" + line.ljust(75))
+        sys.stdout.flush()
+
+    try:
+        results = render_clips(
+            args.video_id,
+            rs,
+            clip_ids=args.clip or None,
+            include_all=args.all,
+            force=args.force,
+            on_progress=progress,
+        )
+    except KeyboardInterrupt:
+        print("\nStopped. Finished clips are kept; run again to continue.")
+        return 130
+    print()
+
+    for r in results:
+        mark = {"done": "OK  ", "skipped": "SKIP", "failed": "FAIL"}[r.status]
+        print(f"[{mark}] {r.title}")
+        if r.output_path:
+            print(f"       {r.output_path}")
+        for check in r.checks:
+            print(f"       [WARN] {check}")
+        if r.error:
+            print(f"       [ERROR] {r.error}")
+    done = sum(r.status != "failed" for r in results)
+    print(f"\n{done}/{len(results)} clips ready in data\\outputs\\{args.video_id}")
+    return 0 if done == len(results) else 1
+
+
+def cmd_process(args: argparse.Namespace) -> int:
+    """Transcribe, then plan: everything up to the review step."""
+    transcribe_args = argparse.Namespace(
+        video_id=args.video_id, language=args.language, force=False
+    )
+    code = cmd_transcribe(transcribe_args)
+    if code != 0:
+        return code
+    print()
+    plan_args = argparse.Namespace(
+        video_id=args.video_id,
+        mode=args.mode,
+        min=args.min,
+        preferred=args.preferred,
+        max=args.max,
+        max_clips=None,
+        no_llm=args.no_llm,
+        no_scenes=False,
+        details=False,
+    )
+    return cmd_plan(plan_args)
+
+
+def cmd_captions(args: argparse.Namespace) -> int:
+    try:
+        results = generate_captions(
+            args.video_id,
+            include_all=args.all,
+            use_llm=not args.no_llm,
+            force=args.force,
+            on_status=lambda msg: print("  " + msg),
+        )
+    except CaptionError as exc:
+        print(f"[ERROR] {exc}")
+        return 1
+    for r in results:
+        mark = "NEW " if r.status == "created" else "KEPT"
+        print(f"[{mark}] {r.title}  ({r.clip_id})")
+        for flag in r.flags:
+            print(f"       [CHECK] {flag}")
+    print("\nSee a caption with: python -m autoreel.cli post-text <clip_id>")
+    return 0
+
+
+def cmd_post_text(args: argparse.Namespace) -> int:
+    post = get_post(args.clip_id)
+    if post is None:
+        print("No caption for this clip yet. Run the 'captions' command first.")
+        return 1
+    print(final_caption(post))
+    print(f"\n[category: {post.category} | cover text: {post.thumbnail_text}]")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="autoreel", description="AutoReel AI command line")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -315,6 +414,38 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("clip_id")
     p.add_argument("status", choices=[s.value for s in ClipStatus])
     p.set_defaults(func=cmd_clip_status)
+
+    p = sub.add_parser("render", help="make vertical MP4 files from planned clips")
+    p.add_argument("video_id")
+    p.add_argument("--all", action="store_true", help="render every clip, not only approved")
+    p.add_argument("--clip", action="append", help="render this clip ID (can repeat)")
+    p.add_argument("--layout", choices=["blur", "crop", "fit"])
+    p.add_argument("--theme", choices=["bold", "boxed", "minimal", "none"])
+    p.add_argument("--preset", help="x264 speed: ultrafast, veryfast, fast, medium")
+    p.add_argument("--no-hook", action="store_true", help="do not show the hook text")
+    p.add_argument("--force", action="store_true", help="render again even if done")
+    p.set_defaults(func=cmd_render)
+
+    p = sub.add_parser("process", help="transcribe and plan in one go")
+    p.add_argument("video_id")
+    p.add_argument("--language", default="auto")
+    p.add_argument("--mode", choices=[m.value for m in ProcessingMode])
+    p.add_argument("--min", type=float)
+    p.add_argument("--preferred", type=float)
+    p.add_argument("--max", type=float)
+    p.add_argument("--no-llm", action="store_true")
+    p.set_defaults(func=cmd_process)
+
+    p = sub.add_parser("captions", help="write Instagram captions and hashtags")
+    p.add_argument("video_id")
+    p.add_argument("--all", action="store_true", help="every clip, not only approved")
+    p.add_argument("--no-llm", action="store_true", help="simple captions without AI")
+    p.add_argument("--force", action="store_true", help="rewrite (your own edits are kept)")
+    p.set_defaults(func=cmd_captions)
+
+    p = sub.add_parser("post-text", help="show the full caption that will be posted")
+    p.add_argument("clip_id")
+    p.set_defaults(func=cmd_post_text)
     return parser
 
 

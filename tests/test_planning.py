@@ -120,3 +120,25 @@ def test_llm_failure_falls_back_to_simple_titles():
     assert clip.hook == sentences[0].text
     assert clip.title
     assert "metadata_fallback" in clip.quality_flags
+
+
+def test_hook_is_short_and_uses_real_words():
+    from autoreel.planning.enrich import short_hook
+
+    long = "I dug with my hands, I pulled her out by her pajamas and behind us her bed went under"
+    hook = short_hook(long)
+    assert hook == "I dug with my hands, I pulled her out by her pajamas\u2026" or hook.endswith(
+        "\u2026"
+    )
+    assert len(hook.split()) <= 15
+    assert long.startswith(hook.rstrip("\u2026").rstrip(","))
+    assert short_hook("Short and sweet.") == "Short and sweet."
+
+
+def test_hook_never_starts_mid_thought():
+    from autoreel.planning.enrich import pick_hook_sentence, short_hook
+
+    sentences = make_sentences(["call us once a day the sky goes dark.", "The town was quiet."])
+    assert pick_hook_sentence(sentences, 0) == "The town was quiet."
+    only_lower = make_sentences(["digging they said our tunnel was weak."])
+    assert short_hook(pick_hook_sentence(only_lower)).startswith("Digging")

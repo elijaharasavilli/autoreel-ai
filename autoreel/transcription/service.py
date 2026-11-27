@@ -120,6 +120,12 @@ def transcribe_video(
     else:
         cached = _load_cached(final_json, engine.name, language)
         if cached is not None:
+            # Re-run sentence building (cheap) so improvements apply to old transcripts.
+            rebuilt = build_sentences(cached.segments)
+            if [s.text for s in rebuilt] != [s.text for s in cached.sentences]:
+                cached = cached.model_copy(update={"sentences": rebuilt})
+                write_all(cached, work)
+                _save_record(cached, final_json)
             files = {ext: work / f"transcript.{ext}" for ext in ("json", "txt", "srt", "vtt")}
             return TranscribeResult(cached, files, from_cache=True)
 

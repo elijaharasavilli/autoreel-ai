@@ -96,3 +96,16 @@ def test_filter_removes_hallucinations_and_repeats():
     kept = filter_segments(segments)
     assert [s.text for s in kept] == ["Real speech.", "More speech."]
     assert [s.id for s in kept] == [0, 1]
+
+
+def test_run_on_speech_is_split_at_the_longest_pause():
+    # 30 words over ~15 s with no punctuation; a clear 0.6 s pause after word 12
+    items, t = [], 0.0
+    for i in range(30):
+        items.append((t, t + 0.4, f" word{i}"))
+        t += 0.5 + (0.6 if i == 11 else 0.0)
+    s = seg(0, 0, t, "run on", words(*items))
+    sentences = build_sentences([s])
+    assert len(sentences) >= 2
+    assert sentences[0].text.split()[-1] == "word11"
+    assert all(x.end - x.start <= 10.0 for x in sentences)

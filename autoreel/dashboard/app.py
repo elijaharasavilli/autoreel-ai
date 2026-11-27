@@ -1,0 +1,450 @@
+"""AutoReel AI dashboard.
+
+Start it from the project folder with:
+    python -m streamlit run autoreel/dashboard/app.py
+"""
+
+import shutil
+import sys
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+import streamlit as st  # noqa: E402
+
+from autoreel.captions.service import (  # noqa: E402
+    final_caption,
+    posts_for_clips,
+    save_post_edit,
+)
+from autoreel.config import get_settings  # noqa: E402
+from autoreel.dashboard.data import (  # noqa: E402
+    VideoRow,
+    latest_renders,
+    list_videos,
+    set_all_clip_status,
+    set_clip_status,
+    stats,
+    update_clip_text,
+)
+from autoreel.dashboard.runner import TaskRunner, tail  # noqa: E402
+from autoreel.database import init_db  # noqa: E402
+from autoreel.ingest import ingest_video  # noqa: E402
+from autoreel.media.tools import MediaError  # noqa: E402
+from autoreel.models import ClipStatus, ProcessingMode  # noqa: E402
+from autoreel.planning.service import latest_plan_clips  # noqa: E402
+
+MODE_HELP = {
+    "hybrid": "Hybrid: story parts and best moments",
+    "sequential": "Sequential: Part 1, Part 2... in story order",
+    "highlights": "Highlights: only the best stand-alone moments",
+}
+VIDEO_TYPES = ["mp4", "mov", "mkv", "avi", "webm"]
+
+st.set_page_config(page_title="AutoReel AI", page_icon="\U0001f3ac", layout="wide")
+
+
+@st.cache_resource
+def get_runner() -> TaskRunner:
+    init_db()
+    return TaskRunner()
+
+
+runner = get_runner()
+settings = get_settings()
+
+
+def fmt_time(seconds: float) -> str:
+    seconds = int(round(seconds or 0))
+    h, rest = divmod(seconds, 3600)
+    m, s = divmod(rest, 60)
+    return f"{h}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}"
+
+
+def start_task(video_id: str, name: str, args: list[str]) -> None:
+    try:
+        runner.start(video_id, name, args)
+        st.toast(f"Started: {name}")
+    except RuntimeError as exc:
+        st.warning(str(exc))
+
+
+# ---------------------------------------------------------------- Add video
+def page_add_video() -> None:
+    st.header("Add a video")
+    mode = st.radio(
+        "What kind of clips do you want?",
+        list(MODE_HELP),
+        format_func=MODE_HELP.get,
+        horizontal=True,
+    )
+    auto_start = st.checkbox("Start transcribing and planning right away", value=True)
+
+    upload_tab, path_tab = st.tabs(["Upload a file", "Add from a file path (big videos)"])
+    source: Path | None = None
+    copy = True
+    with upload_tab:
+        uploaded = st.file_uploader("Video file", type=VIDEO_TYPES)
+        if uploaded and st.button("Add uploaded video", type="primary"):
+            settings.ensure_dirs()
+            target = settings.uploads_dir / f"upload_{int(time.time())}_{uploaded.name}"
+            with open(target, "wb") as out:
+                shutil.copyfileobj(uploaded, out, length=8 * 1024 * 1024)
+            source, copy = target, False  # already inside data/uploads
+    with path_tab:
+        st.caption("Tip: in File Explorer, right-click the video and choose 'Copy as path'.")
+        raw_path = st.text_input("Full path to the video")
+        keep_copy = st.checkbox(
+            "Copy the video into the project (uses more disk space)", value=False
+        )
+        if raw_path and st.button("Add video from path", type="primary"):
+            source, copy = Path(raw_path.strip().strip('"')), keep_copy
+
+    if source is None:
+        return
+    try:
+        with st.spinner("Checking the video..."):
+            result = ingest_video(source, mode=ProcessingMode(mode), copy=copy)
+    except (MediaError, OSError) as exc:
+        st.error(f"Could not add the video: {exc}")
+        return
+
+    info = result.info
+    st.success(f"Added {source.name}")
+    cols = st.columns(4)
+    cols[0].metric("Length", fmt_time(info.duration_seconds))
+    cols[1].metric("Size", f"{info.width}x{info.height}")
+    cols[2].metric("Shape", info.orientation)
+    cols[3].metric("Audio", "yes" if info.has_audio else "no")
+    for warning in result.warnings:
+        st.warning(warning)
+    st.session_state["video_id"] = result.video_id
+    if auto_start and info.has_audio:
+        start_task(
+            result.video_id, "Transcribe + plan", ["process", result.video_id, "--mode", mode]
+        )
+    st.info("Open the **Videos & clips** page to follow progress and review clips.")
+
+
+# ---------------------------------------------------------------- Videos & clips
+def task_panel(video: VideoRow) -> bool:
+    """Show the background task for this video. Returns True while it runs."""
+    task = runner.get(video.id)
+    if task is None:
+        if video.status == "failed" and video.error:
+            st.error(f"Last step failed: {video.error}")
+        return False
+    if task.running:
+        live_task_log(video.id)
+        return True
+    if task.exit_code == 0:
+        st.success(f"Finished: {task.name}")
+    else:
+        st.error(f"{task.name} stopped with an error (code {task.exit_code}).")
+    with st.expander("Show log"):
+        st.code(tail(task.log_path), language=None)
+    return False
+
+
+@st.fragment(run_every=3)
+def live_task_log(video_id: str) -> None:
+    """Only this box refreshes every 3 seconds, so clicks elsewhere are never lost."""
+    task = runner.get(video_id)
+    if task is None or not task.running:
+        st.rerun(scope="app")  # task finished: refresh the whole page once
+        return
+    with st.status(f"Running: {task.name}...", expanded=True):
+        st.code(tail(task.log_path) or "Starting...", language=None)
+        if st.button("Stop", key=f"stop-{video_id}"):
+            runner.stop(video_id)
+            st.rerun(scope="app")
+
+
+def notify(message: str) -> None:
+    """Show a message after the page reloads."""
+    st.session_state["notice"] = message
+
+
+def actions(video: VideoRow, busy: bool) -> None:
+    c1, c2, c3, c4 = st.columns(4)
+    with c1:
+        st.subheader("1. Transcribe + plan")
+        language = st.selectbox(
+            "Language",
+            ["auto", "en", "te", "hi"],
+            key=f"lang-{video.id}",
+            format_func=lambda x: {
+                "auto": "Detect",
+                "en": "English",
+                "te": "Telugu",
+                "hi": "Hindi",
+            }[x],
+        )
+        if st.button("Run", key=f"process-{video.id}", disabled=busy, type="primary"):
+            start_task(video.id, "Transcribe + plan", ["process", video.id, "--language", language])
+            st.rerun()
+    with c2:
+        st.subheader("2. Re-plan")
+        mode = st.selectbox(
+            "Mode",
+            list(MODE_HELP),
+            format_func=MODE_HELP.get,
+            key=f"mode-{video.id}",
+            index=list(MODE_HELP).index(video.mode) if video.mode in MODE_HELP else 0,
+        )
+        lo, hi = st.slider(
+            "Clip length (seconds)",
+            10,
+            180,
+            (int(settings.clip_min_seconds), int(settings.clip_max_seconds)),
+            key=f"len-{video.id}",
+        )
+        if hi > lo:
+            preferred = st.slider(
+                "Preferred length", lo, hi, min(max(60, lo), hi), key=f"pref-{video.id}"
+            )
+        else:
+            preferred = lo
+        no_llm = st.checkbox("Skip AI titles (faster)", key=f"nollm-{video.id}")
+        if st.button("Plan again", key=f"plan-{video.id}", disabled=busy):
+            args = [
+                "plan",
+                video.id,
+                "--mode",
+                mode,
+                "--min",
+                str(lo),
+                "--preferred",
+                str(preferred),
+                "--max",
+                str(hi),
+            ]
+            if no_llm:
+                args.append("--no-llm")
+            start_task(video.id, "Plan clips", args)
+            st.rerun()
+    with c3:
+        st.subheader("3. Render")
+        layout = st.selectbox("Layout", ["blur", "crop", "fit"], key=f"layout-{video.id}")
+        theme = st.selectbox(
+            "Subtitles", ["bold", "boxed", "minimal", "none"], key=f"theme-{video.id}"
+        )
+        render_all = st.checkbox("Render all clips (not only approved)", key=f"all-{video.id}")
+        if st.button("Render", key=f"render-{video.id}", disabled=busy):
+            args = ["render", video.id, "--layout", layout, "--theme", theme]
+            if render_all:
+                args.append("--all")
+            start_task(video.id, "Render clips", args)
+            st.rerun()
+    with c4:
+        st.subheader("4. Captions")
+        st.caption("Instagram caption, hashtags and cover text for each clip.")
+        captions_all = st.checkbox("All clips (not only approved)", key=f"capall-{video.id}")
+        captions_simple = st.checkbox("Simple captions (no AI)", key=f"capllm-{video.id}")
+        redo = st.checkbox("Rewrite existing (keeps your edits)", key=f"capredo-{video.id}")
+        if st.button("Write captions", key=f"captions-{video.id}", disabled=busy):
+            args = ["captions", video.id]
+            if captions_all:
+                args.append("--all")
+            if captions_simple:
+                args.append("--no-llm")
+            if redo:
+                args.append("--force")
+            start_task(video.id, "Write captions", args)
+            st.rerun()
+
+
+def clip_cards(video: VideoRow) -> None:
+    plan, clips = latest_plan_clips(video.id)
+    if plan is None:
+        st.info("No clips yet. Run step 1 above.")
+        return
+    renders = latest_renders(video.id)
+    posts = posts_for_clips([c.id for c in clips])
+    counts = {s: sum(c.status == s for c in clips) for s in ClipStatus}
+    st.subheader(f"Clips ({len(clips)})")
+    st.caption(
+        f"Mode: {plan.mode.value} | approved {counts[ClipStatus.APPROVED]}, "
+        f"rejected {counts[ClipStatus.REJECTED]}, waiting {counts[ClipStatus.PROPOSED]}"
+    )
+    show = st.radio(
+        "Show",
+        ["All", "Waiting", "Approved", "Rejected"],
+        horizontal=True,
+        key=f"filter-{video.id}",
+    )
+    wanted = {
+        "Waiting": ClipStatus.PROPOSED,
+        "Approved": ClipStatus.APPROVED,
+        "Rejected": ClipStatus.REJECTED,
+    }.get(show)
+    if st.button("Approve all waiting clips", key=f"approve-all-{video.id}"):
+        waiting = [c.id for c in clips if c.status == ClipStatus.PROPOSED]
+        set_all_clip_status(waiting, ClipStatus.APPROVED)
+        notify(f"\u2705 Approved {len(waiting)} clips")
+        st.rerun()
+
+    order = {"sequential": 0, "highlight": 1}
+    for clip in sorted(clips, key=lambda c: (order[c.kind], c.part_number or 0, c.rank or 0)):
+        if wanted and clip.status != wanted:
+            continue
+        label = f"Part {clip.part_number}" if clip.kind == "sequential" else f"Top {clip.rank}"
+        icon = {"approved": "\u2705", "rejected": "\u274c"}.get(clip.status.value, "\u23f3")
+        with st.container(border=True):
+            left, right = st.columns([3, 2])
+            with left:
+                st.markdown(
+                    f"**{icon} {label}** \u00b7 {fmt_time(clip.start)}\u2013{fmt_time(clip.end)} "
+                    f"({clip.duration:.0f}s) \u00b7 score **{clip.engagement_score:.0f}** "
+                    f"\u00b7 status: **{clip.status.value.upper()}**"
+                )
+                title = st.text_input("Title", clip.title, key=f"title-{clip.id}")
+                hook = st.text_input("Hook (shown at the top)", clip.hook, key=f"hook-{clip.id}")
+                st.caption(f"Topic: {clip.topic}  |  {clip.summary}")
+                if clip.quality_flags:
+                    st.caption("Flags: " + ", ".join(clip.quality_flags))
+                b1, b2, b3, b4 = st.columns(4)
+                if b1.button("Approve", key=f"ok-{clip.id}", type="primary"):
+                    set_clip_status(clip.id, ClipStatus.APPROVED)
+                    notify(f"\u2705 Approved: {clip.title}")
+                    st.rerun()
+                if b2.button("Reject", key=f"no-{clip.id}"):
+                    set_clip_status(clip.id, ClipStatus.REJECTED)
+                    notify(f"\u274c Rejected: {clip.title}")
+                    st.rerun()
+                if b3.button("Undo", key=f"undo-{clip.id}"):
+                    set_clip_status(clip.id, ClipStatus.PROPOSED)
+                    notify(f"\u21a9 Back to waiting: {clip.title}")
+                    st.rerun()
+                if (title, hook) != (clip.title, clip.hook) and b4.button(
+                    "Save text", key=f"save-{clip.id}"
+                ):
+                    update_clip_text(clip.id, title, hook)
+                    notify("\U0001f4be Saved your text")
+                    st.rerun()
+                with st.expander("Why this clip? / transcript"):
+                    for line in clip.explanation:
+                        st.write("- " + line)
+                    st.write(clip.transcript_text)
+                post = posts.get(clip.id)
+                with st.expander(
+                    "\U0001f4f1 Instagram caption" + (" (ready)" if post else " (not written yet)")
+                ):
+                    if post is None:
+                        st.caption("Use step 4 'Write captions' above, or write your own here.")
+                    for flag in post.review_flags if post else []:
+                        st.warning(f"Please check: {flag}")
+                    cap = st.text_area(
+                        "Caption", post.caption if post else "", key=f"cap-{clip.id}", height=100
+                    )
+                    tags = st.text_input(
+                        "Hashtags (separate with spaces)",
+                        " ".join(post.hashtags) if post else "",
+                        key=f"tags-{clip.id}",
+                    )
+                    cta = st.text_input(
+                        "Call to action",
+                        post.call_to_action if post else settings.caption_call_to_action,
+                        key=f"cta-{clip.id}",
+                    )
+                    cover = st.text_input(
+                        "Cover text", post.thumbnail_text if post else "", key=f"cover-{clip.id}"
+                    )
+                    if st.button("Save caption", key=f"savecap-{clip.id}"):
+                        save_post_edit(clip.id, cap, tags.split(), cover, cta)
+                        notify("\U0001f4be Caption saved")
+                        st.rerun()
+                    if post:
+                        st.caption(f"Category: {post.category} | written by {post.generated_by}")
+                        st.code(final_caption(post), language=None)  # copy button included
+            with right:
+                render = renders.get(clip.id)
+                if render and Path(render.output_path).exists():
+                    st.video(render.output_path)
+                    with open(render.output_path, "rb") as f:
+                        st.download_button(
+                            "Download MP4",
+                            f,
+                            file_name=Path(render.output_path).name,
+                            mime="video/mp4",
+                            key=f"dl-{clip.id}",
+                        )
+                else:
+                    st.caption("Not rendered yet.")
+
+
+def page_videos() -> None:
+    videos = list_videos()
+    if not videos:
+        st.info("No videos yet. Add one on the **Add video** page.")
+        return
+    ids = [v.id for v in videos]
+    current = st.session_state.get("video_id")
+    chosen = st.selectbox(
+        "Video",
+        ids,
+        index=ids.index(current) if current in ids else 0,
+        format_func=lambda i: next(
+            f"{v.filename}  \u00b7  {fmt_time(v.duration)}  \u00b7  {v.created}"
+            for v in videos
+            if v.id == i
+        ),
+    )
+    st.session_state["video_id"] = chosen
+    video = next(v for v in videos if v.id == chosen)
+
+    cols = st.columns(4)
+    cols[0].metric("Length", fmt_time(video.duration))
+    cols[1].metric("Size", f"{video.width}x{video.height}")
+    cols[2].metric("Step", (video.stage or "added").replace("_", " "))
+    cols[3].metric("Status", video.status or "-")
+
+    busy = task_panel(video)
+    st.divider()
+    actions(video, busy)
+    st.divider()
+    clip_cards(video)
+
+
+# ---------------------------------------------------------------- Overview
+def page_overview() -> None:
+    st.header("Overview")
+    numbers = stats()
+    cols = st.columns(4)
+    cols[0].metric("Videos", numbers["videos"])
+    cols[1].metric("Clips planned", numbers["clips"])
+    cols[2].metric("Approved", numbers["approved"])
+    cols[3].metric("Rendered files", numbers["rendered"])
+    rows = [
+        {
+            "Video": v.filename,
+            "Length": fmt_time(v.duration),
+            "Mode": v.mode,
+            "Step": v.stage,
+            "Status": v.status,
+            "Added": v.created,
+        }
+        for v in list_videos()
+    ]
+    if rows:
+        st.dataframe(rows, use_container_width=True, hide_index=True)
+    st.caption(f"Files are stored in {settings.data_dir}")
+
+
+# ---------------------------------------------------------------- Layout
+if "notice" in st.session_state:
+    st.toast(st.session_state.pop("notice"))
+
+st.sidebar.title("\U0001f3ac AutoReel AI")
+page = st.sidebar.radio("Go to", ["Videos & clips", "Add video", "Overview"])
+st.sidebar.caption("Local, free, and private: everything runs on this computer.")
+
+if page == "Add video":
+    page_add_video()
+elif page == "Overview":
+    page_overview()
+else:
+    page_videos()

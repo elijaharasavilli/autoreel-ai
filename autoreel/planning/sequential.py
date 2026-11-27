@@ -5,7 +5,7 @@ Uses dynamic programming to choose cut points that are both strong
 Cuts are only ever placed between sentences.
 """
 
-from autoreel.planning.boundaries import starts_with_continuation
+from autoreel.planning.boundaries import starts_mid_thought
 from autoreel.planning.scoring import PlanContext
 
 WEAK_CUT_PENALTY = 0.8
@@ -35,7 +35,7 @@ def plan_sequential(ctx: PlanContext) -> list[tuple[int, int]]:
             cost = deviation * deviation + WEAK_CUT_PENALTY * (1 - cut_quality)
             if duration < rules.min_seconds:
                 cost += SHORT_PENALTY * (rules.min_seconds - duration) / rules.min_seconds
-            if i > 0 and starts_with_continuation(ctx.sentences[i].text):
+            if i > 0 and starts_mid_thought(ctx.sentences[i].text):
                 cost += CONTINUATION_PENALTY
             if best[i] + cost < best[j]:
                 best[j] = best[i] + cost

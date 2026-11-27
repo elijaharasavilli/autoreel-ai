@@ -6,6 +6,9 @@ SQLAlchemy>=2.0.30
 # Phase 3: speech-to-text (runs locally on CPU)
 faster-whisper>=1.1
 
+# Phase 6: dashboard
+streamlit>=1.37
+
 # Development tools
 pytest>=8.0
 ruff>=0.5

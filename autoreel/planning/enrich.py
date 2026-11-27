@@ -52,6 +52,42 @@ def _clean(text: str, limit: int) -> str:
     return text if len(text) <= limit else text[: limit - 1].rstrip() + "\u2026"
 
 
+MAX_HOOK_WORDS = 14
+
+
+def _capitalize(text: str) -> str:
+    for i, ch in enumerate(text):
+        if ch.isalpha():
+            return text[:i] + ch.upper() + text[i + 1 :]
+    return text
+
+
+def pick_hook_sentence(sentences: list[Sentence], preferred: int = 0) -> str:
+    """Use the preferred sentence unless it starts mid-thought; then the first clean one."""
+    from autoreel.planning.boundaries import starts_mid_thought
+
+    preferred = min(max(preferred, 0), len(sentences) - 1)
+    if not starts_mid_thought(sentences[preferred].text):
+        return sentences[preferred].text
+    for sentence in sentences:
+        if not starts_mid_thought(sentence.text):
+            return sentence.text
+    return sentences[preferred].text
+
+
+def short_hook(text: str) -> str:
+    """On-screen hooks must be short. Keep the real words, cut at a comma if possible."""
+    text = _capitalize(text.strip())
+    words = text.split()
+    if len(words) <= MAX_HOOK_WORDS:
+        return text.strip()
+    head = words[:MAX_HOOK_WORDS]
+    for k in range(len(head) - 1, 3, -1):
+        if head[k].endswith((",", ";", ":")):
+            return " ".join(head[: k + 1]).rstrip(",;:") + "\u2026"
+    return " ".join(head) + "\u2026"
+
+
 def build_prompt(sentences: list[Sentence]) -> str:
     lines = [
         f"{i}: {s.text[:MAX_SENTENCE_CHARS]}"
@@ -75,7 +111,7 @@ def fallback_metadata(clip: PlannedClip, sentences: list[Sentence]) -> None:
     top_words = [w for w, _ in Counter(content_words(clip.text)).most_common(3)]
     clip.topic = _clean(" ".join(top_words) or "general", 60)
     clip.summary = _clean(first, 200)
-    clip.hook = first
+    clip.hook = short_hook(pick_hook_sentence(sentences) if sentences else first)
 
 
 def enrich_clip(clip: PlannedClip, sentences: list[Sentence], llm=None) -> bool:
@@ -96,7 +132,7 @@ def enrich_clip(clip: PlannedClip, sentences: list[Sentence], llm=None) -> bool:
     clip.title = _clean(meta.title, 80)
     clip.topic = _clean(meta.topic, 60)
     clip.summary = _clean(meta.summary, 300)
-    clip.hook = sentences[hook_index].text  # always a real sentence from the clip
+    clip.hook = short_hook(pick_hook_sentence(sentences, hook_index))  # real words only
     clip.engagement_score = round(0.8 * clip.engagement_score + 2.0 * interest, 1)
     clip.explanation.append(f"AI interest rating {interest}/10 (20% of final score)")
     return True

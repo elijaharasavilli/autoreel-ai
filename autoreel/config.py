@@ -31,11 +31,29 @@ class Settings(BaseSettings):
     clip_max_seconds: float = 90.0
     clip_hard_max_seconds: float = 180.0  # platform limit, never exceeded by planning
 
+    # Rendering (vertical video output)
+    render_width: int = 1080
+    render_height: int = 1920
+    render_fps: int = 30
+    render_crf: int = 21  # lower = better quality, bigger file (18-24 is sensible)
+    render_preset: str = "veryfast"  # slower presets = smaller files, more CPU time
+    render_layout: str = "blur"  # blur, crop or fit
+    subtitle_theme: str = "bold"  # bold, boxed, minimal or none
+    subtitle_font: str = "Arial"
+    render_cta_text: str = "Follow for more"  # shown at the end of every clip; "" = off
+    render_part_labels: str = "auto"  # auto, always or never
+
+    # Instagram captions
+    caption_call_to_action: str = "Follow for more!"
+    caption_max_hashtags: int = 8  # Instagram allows 30; fewer, relevant tags look less spammy
+
     whisper_model: str = "small"
     whisper_compute_type: str = "int8"
     whisper_device: str = "cpu"  # "cpu", "cuda" or "auto"
     whisper_beam_size: int = 5  # lower = faster, higher = more accurate
     whisper_cpu_threads: int = 0  # 0 = let the library decide
+    # A punctuated example sentence nudges Whisper to write full stops and commas.
+    whisper_initial_prompt: str = "Hello, and welcome. Here is the story, told clearly."
 
     log_level: str = "INFO"
 

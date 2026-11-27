@@ -91,6 +91,7 @@ class FasterWhisperEngine:
             vad_filter=True,  # skips silence: faster and fewer made-up words
             vad_parameters={"min_silence_duration_ms": 500},
             condition_on_previous_text=False,  # avoids repeating-text loops
+            initial_prompt=self.settings.whisper_initial_prompt or None,
         )
 
         def convert() -> Iterator[Segment]:

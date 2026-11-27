@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from autoreel.planning.boundaries import adjacent_similarities, starts_with_continuation
+from autoreel.planning.boundaries import adjacent_similarities, starts_mid_thought
 from autoreel.planning.schema import DurationRules
 from autoreel.transcription.schema import Sentence
 from autoreel.transcription.sentences import SENTENCE_ENDINGS
@@ -187,7 +187,7 @@ def score_clip(
 
     flags: list[str] = []
     if first > 0 and (
-        starts_with_continuation(ctx.sentences[first].text) or ctx.cut_before(first) < 0.15
+        starts_mid_thought(ctx.sentences[first].text) or ctx.cut_before(first) < 0.15
     ):
         flags.append("starts_mid_thought")
     if last < ctx.count - 1 and (not ends_cleanly or ctx.cut_after(last) < 0.15):
