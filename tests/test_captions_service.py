@@ -76,3 +76,18 @@ def test_approved_only_by_default(video_id):
         chosen = clip.id
     results = generate_captions(video_id, use_llm=False)
     assert [r.clip_id for r in results] == [chosen]
+
+
+def test_empty_caption_is_replaced_and_cannot_be_saved(video_id):
+    from autoreel.models import PostMetadata
+
+    with session_scope() as session:
+        clip_id = session.query(Clip).first().id
+        session.add(PostMetadata(clip_id=clip_id, caption="", hashtags=[], edited_by_user=True))
+    with pytest.raises(CaptionError, match="empty"):
+        save_post_edit(clip_id, "   ", [], "", "")
+    results = {
+        r.clip_id: r.status for r in generate_captions(video_id, include_all=True, use_llm=False)
+    }
+    assert results[clip_id] == "created"
+    assert get_post(clip_id).caption.strip()

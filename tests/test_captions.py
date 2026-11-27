@@ -93,3 +93,36 @@ def test_assembled_caption_respects_instagram_limits():
     assert text.startswith("Part 2: ")
     short = assemble_caption("Hello there.", ["sand", "#Tunnel"], "Follow for more!")
     assert short == "Hello there.\n\nFollow for more!\n\n#sand #Tunnel"
+
+
+def test_joined_hashtags_about_the_clip_are_kept():
+    clip = ClipText(
+        transcript="Sand falls from the sky every night. Grandma buries the tunnel. "
+        "Everyone builds higher.",
+        title="Sand Falls from Sky",
+        hook="Sand falls from the sky.",
+        topic="Survival",
+        summary="Sand falls and buries the town.",
+    )
+    kept, removed = clean_hashtags(
+        ["sandfallsfromsky", "worldbuilding", "grandmastunnel", "cryptomoney", "every"],
+        clip,
+        "Storytelling",
+        8,
+    )
+    assert {"sandfallsfromsky", "worldbuilding", "grandmastunnel"} <= set(kept)
+    assert "cryptomoney" in removed and "every" in removed
+
+
+def test_top_up_never_uses_filler_words():
+    clip = ClipText(
+        transcript="Every one of them said every thing again. The sand fell. The sand rose.",
+        title="Sand",
+        hook="The sand fell.",
+        topic="",
+        summary="",
+    )
+    kept, _ = clean_hashtags([], clip, "Storytelling", 8)
+    assert "every" not in kept and "one" not in kept
+    assert kept[0] in {"storytelling", "story", "storytime"}
+    assert "sand" in kept

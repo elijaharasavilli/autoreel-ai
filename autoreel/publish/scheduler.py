@@ -92,7 +92,9 @@ def ready_clips(video_id: str) -> list[tuple[Clip, Render]]:
                 .order_by(Render.created_at.desc())
                 .first()
             )
-            if render and Path(render.output_path).exists() and get_post(clip.id):
+            post = get_post(clip.id)
+            has_caption = post is not None and bool(post.caption.strip())
+            if render and Path(render.output_path).exists() and has_caption:
                 ready.append((clip, render))
         session.expunge_all()
     order = {"sequential": 0, "highlight": 1}

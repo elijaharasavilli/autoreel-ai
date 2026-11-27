@@ -6,8 +6,32 @@ from datetime import UTC, datetime
 
 from sqlalchemy import JSON, DateTime, Enum, Float, ForeignKey, String, Text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
+from sqlalchemy.types import TypeDecorator
 
 from autoreel.database import Base
+
+
+class UTCDateTime(TypeDecorator):
+    """Always store times as UTC and always read them back with a timezone.
+
+    SQLite has no timezone support: without this, an India time (UTC+5:30)
+    would be saved as if it were UTC and come back 5.5 hours wrong.
+    """
+
+    impl = DateTime
+    cache_ok = True
+
+    def process_bind_param(self, value, dialect):
+        if value is None:
+            return None
+        if value.tzinfo is None:
+            value = value.replace(tzinfo=UTC)  # our code always means UTC
+        return value.astimezone(UTC).replace(tzinfo=None)
+
+    def process_result_value(self, value, dialect):
+        if value is None:
+            return None
+        return value.replace(tzinfo=UTC)
 
 
 def new_id() -> str:
@@ -73,7 +97,7 @@ class Video(Base):
     file_size_bytes: Mapped[int | None]
     validation_warnings: Mapped[list[str]] = mapped_column(JSON, default=list)
 
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utcnow)
 
     jobs: Mapped[list["Job"]] = relationship(back_populates="video", cascade="all, delete-orphan")
 
@@ -94,10 +118,8 @@ class Job(Base):
     progress: Mapped[float] = mapped_column(Float, default=0.0)  # 0.0 to 1.0
     error_message: Mapped[str | None] = mapped_column(Text)
 
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
-    updated_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), default=utcnow, onupdate=utcnow
-    )
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utcnow, onupdate=utcnow)
 
     video: Mapped[Video] = relationship(back_populates="jobs")
 
@@ -117,7 +139,7 @@ class TranscriptRecord(Base):
     sentence_count: Mapped[int] = mapped_column(default=0)
     word_count: Mapped[int] = mapped_column(default=0)
     processing_seconds: Mapped[float] = mapped_column(Float, default=0.0)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utcnow)
 
 
 class ClipPlan(Base):
@@ -133,7 +155,7 @@ class ClipPlan(Base):
     rules: Mapped[dict] = mapped_column(JSON, default=dict)
     embedder: Mapped[str] = mapped_column(String(128))
     llm_model: Mapped[str | None] = mapped_column(String(128))
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utcnow)
 
     clips: Mapped[list["Clip"]] = relationship(
         back_populates="plan", cascade="all, delete-orphan", order_by="Clip.start"
@@ -166,7 +188,7 @@ class Clip(Base):
         Enum(ClipStatus, values_callable=_enum_values, native_enum=False),
         default=ClipStatus.PROPOSED,
     )
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utcnow)
 
     plan: Mapped[ClipPlan] = relationship(back_populates="clips")
 
@@ -189,7 +211,7 @@ class Render(Base):
     file_size_bytes: Mapped[int | None]
     checks: Mapped[list[str]] = mapped_column(JSON, default=list)
     error: Mapped[str | None] = mapped_column(Text)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utcnow)
 
 
 class PostMetadata(Base):
@@ -209,9 +231,7 @@ class PostMetadata(Base):
     review_flags: Mapped[list[str]] = mapped_column(JSON, default=list)
     generated_by: Mapped[str] = mapped_column(String(128), default="")
     edited_by_user: Mapped[bool] = mapped_column(default=False)
-    updated_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), default=utcnow, onupdate=utcnow
-    )
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utcnow, onupdate=utcnow)
 
 
 class ScheduledPost(Base):
@@ -223,7 +243,7 @@ class ScheduledPost(Base):
     clip_id: Mapped[str] = mapped_column(ForeignKey("clips.id", ondelete="CASCADE"))
     video_id: Mapped[str] = mapped_column(ForeignKey("videos.id", ondelete="CASCADE"))
     title: Mapped[str] = mapped_column(String(200), default="")
-    scheduled_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    scheduled_at: Mapped[datetime] = mapped_column(UTCDateTime())
     status: Mapped[PostStatus] = mapped_column(
         Enum(PostStatus, values_callable=_enum_values, native_enum=False),
         default=PostStatus.SCHEDULED,
@@ -235,5 +255,26 @@ class ScheduledPost(Base):
     container_id: Mapped[str | None] = mapped_column(String(64))
     media_id: Mapped[str | None] = mapped_column(String(64))
     permalink: Mapped[str | None] = mapped_column(String(512))
-    published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    published_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utcnow)
+
+
+class PostMetrics(Base):
+    """A snapshot of a published Reel's numbers. Several snapshots show growth over time."""
+
+    __tablename__ = "post_metrics"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
+    post_id: Mapped[str] = mapped_column(ForeignKey("scheduled_posts.id", ondelete="CASCADE"))
+    media_id: Mapped[str] = mapped_column(String(64))
+    collected_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utcnow)
+    views: Mapped[int | None]
+    reach: Mapped[int | None]
+    likes: Mapped[int | None]
+    comments: Mapped[int | None]
+    saved: Mapped[int | None]
+    shares: Mapped[int | None]
+    total_interactions: Mapped[int | None]
+    avg_watch_ms: Mapped[int | None]
+    total_watch_ms: Mapped[int | None]
+    raw: Mapped[dict] = mapped_column(JSON, default=dict)

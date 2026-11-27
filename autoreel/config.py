@@ -50,10 +50,34 @@ class Settings(BaseSettings):
     # Instagram publishing (Instagram API with Instagram Login)
     instagram_access_token: str = ""  # keep secret: only in .env, never on GitHub
     instagram_api_version: str = "v25.0"
+    # New Meta apps use "Unified login" (graph.facebook.com, system-user token).
+    # Older apps with Instagram login use graph.instagram.com.
+    instagram_api_host: str = "graph.facebook.com"
+    instagram_account_id: str = ""  # Instagram account ID (from Meta Business settings)
     publish_times: str = "10:00,18:00"  # daily posting times on this computer's clock
     publish_max_per_day: int = 2
     publish_share_to_feed: bool = True
     cloudflared_path: str = "cloudflared"
+
+    # Analytics
+    analytics_interval_hours: float = 6.0  # how often the worker collects Instagram numbers
+
+    # Autopilot (runs by itself in the background)
+    autopilot_mode: str = "review"  # "review": stop for your approval | "full": approve + post
+    autopilot_clip_mode: str = "hybrid"  # mode for videos dropped in the inbox
+    autopilot_max_clips_per_video: int = 5  # full mode: best N clips are approved
+    autopilot_min_score: float = 45.0  # full mode: clips below this score wait for you
+    weekly_report_day: str = "sunday"
+    weekly_report_time: str = "20:00"
+    telegram_bot_token: str = ""  # from @BotFather; keep secret like the Instagram token
+
+    @property
+    def inbox_dir(self) -> Path:
+        return self.data_dir / "inbox"
+
+    @property
+    def reports_dir(self) -> Path:
+        return self.data_dir / "reports"
 
     @property
     def secrets_dir(self) -> Path:
@@ -96,6 +120,8 @@ class Settings(BaseSettings):
         """Create every data folder if it does not exist yet."""
         for folder in (
             self.data_dir,
+            self.data_dir / "inbox",
+            self.data_dir / "reports",
             self.uploads_dir,
             self.work_dir,
             self.outputs_dir,

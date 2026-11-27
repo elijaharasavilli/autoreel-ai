@@ -77,7 +77,8 @@ def generate_captions(
     for index, clip in enumerate(clips, 1):
         with session_scope() as session:
             existing = session.query(PostMetadata).filter_by(clip_id=clip.id).first()
-            keep = existing is not None and (existing.edited_by_user or not force)
+            has_text = existing is not None and bool(existing.caption.strip())
+            keep = has_text and (existing.edited_by_user or not force)
         if keep:
             results.append(CaptionResult(clip.id, clip.title, "kept", existing.review_flags))
             continue
@@ -135,6 +136,8 @@ def save_post_edit(
     clip_id: str, caption: str, hashtags: list[str], thumbnail_text: str, call_to_action: str
 ) -> None:
     """Your edits are kept: re-generating captions will not overwrite them."""
+    if not caption.strip():
+        raise CaptionError("The caption is empty. Write some text before saving.")
     with session_scope() as session:
         post = session.query(PostMetadata).filter_by(clip_id=clip_id).first()
         if post is None:

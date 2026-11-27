@@ -9,6 +9,12 @@ from pathlib import Path
 # Hide a harmless Hugging Face warning about symlinks on Windows.
 os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
 
+from autoreel.analytics.collector import collect_metrics
+from autoreel.analytics.report import build_report
+from autoreel.automation.autopilot import Autopilot, status_text
+from autoreel.automation.state import update_state
+from autoreel.automation.telegram import TelegramBot, TelegramError, setup_chat
+from autoreel.automation.weekly import build_weekly_text, save_weekly_report
 from autoreel.captions.service import CaptionError, final_caption, generate_captions, get_post
 from autoreel.config import get_settings
 from autoreel.database import init_db, session_scope
@@ -377,7 +383,7 @@ def _parse_local_time(text: str):
 
 def cmd_ig_connect(args: argparse.Namespace) -> int:
     try:
-        account = connect(args.token)
+        account = connect(args.token, args.account_id)
         client, _ = get_client()
         used, total = client.publishing_limit(account.user_id)
     except InstagramError as exc:
@@ -492,6 +498,103 @@ def cmd_worker(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_analytics_collect(args: argparse.Namespace) -> int:
+    try:
+        client, _ = get_client()
+    except InstagramError as exc:
+        print(f"[ERROR] {exc}")
+        return 1
+    result = collect_metrics(client, force=args.force)
+    print(f"Updated {result.collected} Reel(s), skipped {result.skipped} (checked recently).")
+    for problem in result.failed:
+        print(f"  [WARN] {problem}")
+    return 0
+
+
+def cmd_analytics(args: argparse.Namespace) -> int:
+    report = build_report()
+    if report.table.empty:
+        print("No published Reels yet.")
+        return 0
+    t = report.totals
+    print(
+        f"Reels: {t['posts']:.0f} | views: {t['views']:.0f} | likes: {t['likes']:.0f} | "
+        f"saves: {t['saved']:.0f} | shares: {t['shares']:.0f} | "
+        f"median engagement: {t['median_engagement_rate']:.1%}"
+    )
+    print()
+    for _, row in report.table.iterrows():
+        views = "-" if pd_isna(row["views"]) else f"{row['views']:.0f}"
+        print(f"{row['posted']:%d %b %H:%M}  views {views:>6}  {row['title'][:55]}")
+    print()
+    for advice in report.advice:
+        print(f"* {advice.title} [{advice.strength}, {advice.based_on} posts]")
+        print(f"  {advice.detail}")
+    for note in report.notes:
+        print(f"Note: {note}")
+    return 0
+
+
+def pd_isna(value) -> bool:
+    return value is None or value != value  # NaN is the only value not equal to itself
+
+
+def cmd_autopilot(args: argparse.Namespace) -> int:
+    import logging
+
+    log = logging.getLogger("autoreel.autopilot")
+
+    def printer(message: str) -> None:
+        log.info(message)  # always saved to data/logs/autoreel.log
+        try:
+            print(message, flush=True)
+        except (OSError, ValueError, AttributeError):
+            pass  # started without a window (pythonw): the log file is enough
+
+    try:
+        Autopilot(printer=printer).run()
+    except KeyboardInterrupt:
+        printer("Autopilot stopped.")
+    return 0
+
+
+def cmd_telegram_setup(args: argparse.Namespace) -> int:
+    settings = get_settings()
+    try:
+        bot = TelegramBot(settings.telegram_bot_token)
+        chat_id, name = setup_chat(bot, settings)
+        bot.send(chat_id, f"Hi {name}! AutoReel is connected. Send /help to see commands.")
+    except TelegramError as exc:
+        print(f"[ERROR] {exc}")
+        return 1
+    print(f"Telegram connected for {name}. Check your phone!")
+    return 0
+
+
+def cmd_weekly_report(args: argparse.Namespace) -> int:
+    text = build_weekly_text()
+    print(text)
+    print(f"\nSaved to {save_weekly_report(text)}")
+    return 0
+
+
+def cmd_pause(args: argparse.Namespace) -> int:
+    update_state(paused=True)
+    print("Autopilot paused.")
+    return 0
+
+
+def cmd_resume(args: argparse.Namespace) -> int:
+    update_state(paused=False)
+    print("Autopilot running.")
+    return 0
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    print(status_text(get_settings()))
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="autoreel", description="AutoReel AI command line")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -589,6 +692,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("ig-connect", help="connect your Instagram account (token from .env)")
     p.add_argument("--token", help="paste a token instead of reading it from .env")
+    p.add_argument("--account-id", help="Instagram account ID (if not found automatically)")
     p.set_defaults(func=cmd_ig_connect)
 
     p = sub.add_parser("tunnel-test", help="check the temporary public link works")
@@ -625,6 +729,30 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--once", action="store_true", help="check one time and exit")
     p.add_argument("--dry-run", action="store_true", help="check due posts without posting")
     p.set_defaults(func=cmd_worker)
+
+    p = sub.add_parser("analytics-collect", help="fetch views, likes, saves... from Instagram")
+    p.add_argument("--force", action="store_true", help="fetch even if checked recently")
+    p.set_defaults(func=cmd_analytics_collect)
+
+    p = sub.add_parser("analytics", help="show performance and suggestions")
+    p.set_defaults(func=cmd_analytics)
+
+    p = sub.add_parser("autopilot", help="run everything automatically in the background")
+    p.set_defaults(func=cmd_autopilot)
+
+    p = sub.add_parser("telegram-setup", help="connect your Telegram bot")
+    p.set_defaults(func=cmd_telegram_setup)
+
+    p = sub.add_parser("weekly-report", help="create the weekly report now")
+    p.set_defaults(func=cmd_weekly_report)
+
+    for name, func, text in [
+        ("pause", cmd_pause, "pause Autopilot"),
+        ("resume", cmd_resume, "resume Autopilot"),
+        ("status", cmd_status, "show Autopilot status"),
+    ]:
+        p = sub.add_parser(name, help=text)
+        p.set_defaults(func=func)
     return parser
 
 

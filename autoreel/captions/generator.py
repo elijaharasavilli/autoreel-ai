@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 from pydantic import BaseModel, ValidationError
 
 from autoreel.llm.ollama import LLMError
-from autoreel.planning.embeddings import STOPWORDS, keywords, tokenize
+from autoreel.planning.embeddings import STOPWORDS, _stem, keywords, tokenize
 
 log = logging.getLogger(__name__)
 
@@ -64,6 +64,107 @@ SPAM_TAGS = {
     "reels",
     "reelsinstagram",
     "instadaily",
+}
+# Common words that make weak hashtags (#every, #one, #thing...)
+FILLER_WORDS = {
+    "every",
+    "one",
+    "thing",
+    "things",
+    "something",
+    "everything",
+    "nothing",
+    "going",
+    "said",
+    "back",
+    "even",
+    "still",
+    "much",
+    "many",
+    "make",
+    "made",
+    "take",
+    "came",
+    "come",
+    "went",
+    "know",
+    "think",
+    "want",
+    "time",
+    "because",
+    "about",
+    "would",
+    "could",
+    "should",
+    "into",
+    "over",
+    "only",
+    "also",
+    "very",
+    "each",
+    "some",
+    "more",
+    "most",
+    "other",
+    "after",
+    "before",
+    "again",
+    "never",
+    "always",
+    "maybe",
+    "here",
+    "there",
+    "then",
+    "than",
+    "them",
+    "they",
+    "were",
+    "what",
+    "when",
+    "where",
+    "which",
+    "while",
+    "with",
+    "your",
+    "yours",
+    "ours",
+    "first",
+    "last",
+    "next",
+    "same",
+    "another",
+    "away",
+    "around",
+    "down",
+    "high",
+    "long",
+}
+# Genre words that are fine in compound hashtags even if never spoken (#worldbuilding)
+GENRE_WORDS = {
+    "story",
+    "stories",
+    "storytime",
+    "storytelling",
+    "short",
+    "tale",
+    "tales",
+    "fantasy",
+    "animation",
+    "animated",
+    "world",
+    "building",
+    "life",
+    "fiction",
+    "series",
+    "part",
+    "reels",
+    "video",
+    "drama",
+    "mystery",
+    "adventure",
+    "family",
+    "survival",
+    "magic",
 }
 CLICKBAIT = ("you won't believe", "you wont believe", "gone wrong", "shocking truth", "must watch")
 
@@ -141,11 +242,37 @@ def _tag_words(tag: str) -> list[str]:
     return [p.lower() for p in parts]
 
 
+def _splits_into_known_words(text: str, known: set[str], content: set[str]) -> bool:
+    """True if e.g. 'sandfallsfromsky' = sand + falls + from + sky, using known words,
+    with at least one real content word from the clip."""
+    text = text.lower()
+    best: list[tuple[bool, bool] | None] = [None] * (len(text) + 1)
+    best[0] = (True, False)  # (reachable, used a content word)
+    for end in range(1, len(text) + 1):
+        for begin in range(max(0, end - 20), end):
+            state = best[begin]
+            if not state:
+                continue
+            piece = text[begin:end]
+            if len(piece) < 2 and piece not in {"a", "i"}:
+                continue
+            stem = _stem(piece)
+            if piece in known or stem in known:
+                hit = state[1] or stem in content or piece in content
+                if best[end] is None or (hit and not best[end][1]):
+                    best[end] = (True, hit)
+    final = best[len(text)]
+    return bool(final and final[1])
+
+
 def clean_hashtags(
     raw: list[str], clip: ClipText, category: str, limit: int
 ) -> tuple[list[str], list[str]]:
     """Keep hashtags that relate to the clip. Returns (kept, removed)."""
-    allowed_words = set(tokenize(" ".join([clip.transcript, clip.title, clip.topic])))
+    source = " ".join([clip.transcript, clip.title, clip.topic])
+    content = set(tokenize(source))  # stemmed content words of the clip
+    known = content | STOPWORDS | GENRE_WORDS | {_stem(w) for w in GENRE_WORDS}
+    known |= {w.lower() for w in re.findall(r"\w+", source)}
     category_tags = set(CATEGORY_TAGS.get(category, []))
     kept, removed, seen = [], [], set()
     for item in raw:
@@ -155,17 +282,21 @@ def clean_hashtags(
             continue
         seen.add(key)
         words = [w for w in _tag_words(tag) if w not in STOPWORDS]
-        related = key in category_tags or any(
-            t in allowed_words for w in words for t in tokenize(w)
+        related = (
+            key in category_tags
+            or any(t in content for w in words for t in tokenize(w))
+            or _splits_into_known_words(key, known, content)
         )
-        if key in SPAM_TAGS or not related:
+        if key in SPAM_TAGS or key in FILLER_WORDS or not related:
             removed.append(tag)
             continue
         kept.append(tag)
 
-    # Top up with the clip's own keywords and category tags.
-    extras = [w for w, _ in Counter(keywords(clip.transcript)).most_common(10)]
-    extras += CATEGORY_TAGS.get(category, [])
+    # Top up: genre tags first, then strong words the clip repeats (no filler).
+    counts = Counter(w for w in keywords(clip.transcript) if len(w) >= 4 and w not in FILLER_WORDS)
+    extras = list(CATEGORY_TAGS.get(category, []))
+    extras += [w for w, n in counts.most_common(10) if n >= 2]
+    extras += [w for w, n in counts.most_common(10) if n < 2]
     for word in extras:
         if len(kept) >= max(3, min(limit, 5)):
             break

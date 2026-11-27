@@ -88,8 +88,8 @@ def publish_post(
         if not path.exists():
             raise InstagramError(f"Video file is missing: {path}")
         meta = get_post(clip_id)
-        if meta is None:
-            raise InstagramError("This clip has no caption.")
+        if meta is None or not meta.caption.strip():
+            raise InstagramError("This clip has no caption text. Write one before posting.")
         caption = final_caption(meta)
         used, total = client.publishing_limit(ig_id)
         if used >= total:

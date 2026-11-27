@@ -1,0 +1,112 @@
+"""Control Autopilot from your phone with a free Telegram bot.
+
+The bot only answers the one chat saved during setup (yours). It works from
+anywhere because the laptop asks Telegram for new messages (no open ports).
+"""
+
+import json
+import logging
+import urllib.error
+import urllib.parse
+import urllib.request
+from typing import Any
+
+from autoreel.config import Settings, get_settings
+
+log = logging.getLogger(__name__)
+MAX_MESSAGE = 4000  # Telegram limit is 4096 characters
+
+
+class TelegramError(Exception):
+    pass
+
+
+class TelegramBot:
+    def __init__(self, token: str, timeout: float = 35) -> None:
+        if not token:
+            raise TelegramError("No Telegram bot token. Add AUTOREEL_TELEGRAM_BOT_TOKEN to .env")
+        self.base = f"https://api.telegram.org/bot{token}"
+        self.timeout = timeout
+
+    def _call(self, method: str, params: dict[str, Any], timeout: float | None = None) -> Any:
+        data = urllib.parse.urlencode(params).encode("utf-8")
+        try:
+            with urllib.request.urlopen(
+                f"{self.base}/{method}", data=data, timeout=timeout or self.timeout
+            ) as response:
+                result = json.load(response)
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+            raise TelegramError(f"Telegram not reachable: {exc}") from exc
+        if not result.get("ok"):
+            raise TelegramError(result.get("description", "Telegram error"))
+        return result["result"]
+
+    def send(self, chat_id: str | int, text: str) -> None:
+        for start in range(0, max(len(text), 1), MAX_MESSAGE):
+            self._call(
+                "sendMessage",
+                {
+                    "chat_id": chat_id,
+                    "text": text[start : start + MAX_MESSAGE],
+                    "disable_web_page_preview": "true",
+                },
+            )
+
+    def updates(self, offset: int | None, wait: int = 20) -> list[dict[str, Any]]:
+        params: dict[str, Any] = {"timeout": wait, "allowed_updates": '["message"]'}
+        if offset is not None:
+            params["offset"] = offset
+        return self._call("getUpdates", params, timeout=wait + 10)
+
+
+def _secrets_path(settings: Settings):
+    settings.secrets_dir.mkdir(parents=True, exist_ok=True)
+    return settings.secrets_dir / "telegram.json"
+
+
+def saved_chat_id(settings: Settings | None = None) -> str | None:
+    path = _secrets_path(settings or get_settings())
+    if not path.exists():
+        return None
+    return json.loads(path.read_text(encoding="utf-8")).get("chat_id")
+
+
+def setup_chat(bot: TelegramBot, settings: Settings | None = None) -> tuple[str, str]:
+    """Find the chat of the person who messaged the bot and remember it."""
+    settings = settings or get_settings()
+    messages = [u["message"] for u in bot.updates(None, wait=0) if "message" in u]
+    if not messages:
+        raise TelegramError("No messages found. Open your bot in Telegram, send /start, try again.")
+    chat = messages[-1]["chat"]
+    chat_id = str(chat["id"])
+    name = chat.get("first_name") or chat.get("username") or "you"
+    _secrets_path(settings).write_text(json.dumps({"chat_id": chat_id}), encoding="utf-8")
+    return chat_id, name
+
+
+class Notifier:
+    """Sends messages if Telegram is set up; silently does nothing otherwise."""
+
+    def __init__(self, bot: TelegramBot | None, chat_id: str | None) -> None:
+        self.bot = bot
+        self.chat_id = chat_id
+
+    @classmethod
+    def from_settings(cls, settings: Settings | None = None) -> "Notifier":
+        settings = settings or get_settings()
+        chat_id = saved_chat_id(settings)
+        if not settings.telegram_bot_token or not chat_id:
+            return cls(None, None)
+        return cls(TelegramBot(settings.telegram_bot_token), chat_id)
+
+    @property
+    def enabled(self) -> bool:
+        return self.bot is not None and self.chat_id is not None
+
+    def send(self, text: str) -> None:
+        if not self.enabled:
+            return
+        try:
+            self.bot.send(self.chat_id, text)
+        except TelegramError as exc:
+            log.warning("Could not send Telegram message: %s", exc)

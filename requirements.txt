@@ -8,6 +8,7 @@ faster-whisper>=1.1
 
 # Phase 6: dashboard
 streamlit>=1.37
+pandas>=2.0
 
 # Development tools
 pytest>=8.0

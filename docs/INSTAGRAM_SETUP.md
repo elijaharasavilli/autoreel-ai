@@ -1,38 +1,44 @@
 # Connect Instagram (one-time setup)
 
-AutoReel AI uses the official **Instagram API with Instagram Login**. No Facebook Page is needed.
-Meta changes its dashboard from time to time, so button names may differ slightly.
+New Meta apps use **API setup with Unified login**: a business portfolio owns the app and your
+Instagram account, and you get a **system-user access token** that does not expire.
+Meta changes its dashboard often, so button names may differ slightly.
 
 ## 1. Professional account
-Instagram app → Settings → **Account type and tools** → **Switch to professional account** → **Creator**.
+Instagram app -> Settings -> **Account type and tools** -> **Switch to professional account** -> **Creator**.
 
-## 2. Meta app
-1. Go to https://developers.facebook.com → **My Apps** → **Create app**.
-2. Choose the use case for managing content on Instagram, app type **Business**.
-3. In the app, open **Instagram → API setup with Instagram login**.
-4. If asked, add your Instagram account under **App roles → Roles** as an Instagram tester and
-   accept the invite in Instagram.
-5. In **Generate access tokens**, click **Add account**, log in to Instagram, allow the permissions
-   (`instagram_business_basic`, `instagram_business_content_publish`), and copy the token.
+## 2. Meta app and business portfolio
+1. https://developers.facebook.com -> **My Apps** -> **Create app** -> use case
+   **Manage messaging & content on Instagram**.
+2. Create or select a **business portfolio** when asked (choose "Verify later": verification is
+   only needed for App Review / other people's data).
 
-## 3. Give the token to AutoReel
-Paste it into `.env` (never into `.env.example`, never on GitHub, never in screenshots):
+## 3. Configuration and token
+In the app: **Use cases -> Customize -> API setup with Unified login**:
+1. **Create new configuration** and select your Instagram account as the asset.
+2. Generate the **system-user access token** (it starts with `EAA`). Copy it.
+
+Never paste the token in chat, screenshots, `.env.example` or GitHub.
+
+## 4. Give the token to AutoReel
+Add to `.env`:
 
 ```
 AUTOREEL_INSTAGRAM_ACCESS_TOKEN=paste-here
+AUTOREEL_INSTAGRAM_API_HOST=graph.facebook.com
+# Only if ig-connect cannot find it automatically:
+AUTOREEL_INSTAGRAM_ACCOUNT_ID=
 ```
 
-Then run:
+The Instagram account ID is shown in Meta Business settings -> Accounts -> Instagram accounts.
 
 ```powershell
 python -m autoreel.cli ig-connect
 ```
 
-The token is copied to `data\secrets\instagram.json` and refreshed automatically before it expires.
-
-## 4. Public link for videos
-Instagram downloads each Reel from a public link. AutoReel opens a temporary Cloudflare link for
-one file only while Instagram downloads it, then closes it.
+## 5. Public link for videos
+Instagram downloads each Reel from a temporary Cloudflare link that AutoReel opens for one
+file and closes afterwards:
 
 ```powershell
 winget install --id Cloudflare.cloudflared

@@ -12,7 +12,8 @@ Runs fully locally and free: Python, FFmpeg, faster-whisper and Ollama.
 - [x] Phase 6: Streamlit dashboard (add videos, background tasks, review/edit/approve clips, preview renders)
 - [x] Phase 7: grounded Instagram captions, hashtag filtering, review flags, editable post text
 - [x] Phase 8: scheduled Instagram publishing (queue, worker, retries, duplicate protection, temporary public link)
-- [ ] Phase 9: analytics and recommendations
+- [x] Phase 9: Instagram insights collection, analytics dashboard, evidence-based suggestions
+- [x] Autopilot: starts with Windows, inbox folder automation, Telegram control, weekly reports
 
 ## Setup (Windows PowerShell)
 ```powershell
@@ -23,6 +24,9 @@ Copy-Item .env.example .env
 python -m autoreel.doctor
 pytest
 ```
+
+## Autopilot (hands-free)
+See docs/AUTOPILOT.md: drop videos into `data\inbox`, control everything from Telegram.
 
 ## Dashboard
 ```powershell
@@ -49,7 +53,12 @@ python -m autoreel.cli post-text <clip_id>                   # final caption tex
 python -m autoreel.cli ig-connect                            # connect Instagram (see docs/INSTAGRAM_SETUP.md)
 python -m autoreel.cli schedule <video_id>                   # queue ready clips
 python -m autoreel.cli queue                                 # see the queue
-python -m autoreel.cli worker                                # post on schedule
+python -m autoreel.cli worker                                # post on schedule + collect stats
+python -m autoreel.cli analytics-collect                     # fetch Reel numbers now
+python -m autoreel.cli analytics                             # performance + suggestions
+python -m autoreel.cli autopilot                             # everything, automatically
+python -m autoreel.cli telegram-setup                        # connect your Telegram bot
+python -m autoreel.cli weekly-report                         # weekly summary now
 ```
 Modes: `sequential` (story parts), `highlights` (best moments), `hybrid` (both).
 
@@ -72,6 +81,9 @@ autoreel/
   dashboard/        Streamlit app and background task runner
   captions/         grounded captions, hashtag checks, post text
   publish/          Instagram client, scheduler, worker, temporary public link
+  analytics/        insights snapshots, report, recommendations
+  automation/       autopilot loops, inbox pipeline, Telegram bot, weekly report
+scripts/            Windows auto-start install/uninstall
 tests/              pytest tests
 data/               videos, database, logs (not committed)
 ```

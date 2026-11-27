@@ -15,6 +15,13 @@ if str(ROOT) not in sys.path:
 
 import streamlit as st  # noqa: E402
 
+from autoreel.analytics.report import build_report  # noqa: E402
+from autoreel.automation.state import load_state, update_state  # noqa: E402
+from autoreel.automation.weekly import (  # noqa: E402
+    build_weekly_text,
+    latest_weekly_report,
+    save_weekly_report,
+)
 from autoreel.captions.service import (  # noqa: E402
     final_caption,
     posts_for_clips,
@@ -365,9 +372,12 @@ def clip_cards(video: VideoRow) -> None:
                         "Cover text", post.thumbnail_text if post else "", key=f"cover-{clip.id}"
                     )
                     if st.button("Save caption", key=f"savecap-{clip.id}"):
-                        save_post_edit(clip.id, cap, tags.split(), cover, cta)
-                        notify("\U0001f4be Caption saved")
-                        st.rerun()
+                        if not cap.strip():
+                            st.warning("Write some caption text first (or use step 4).")
+                        else:
+                            save_post_edit(clip.id, cap, tags.split(), cover, cta)
+                            notify("\U0001f4be Caption saved")
+                            st.rerun()
                     if post:
                         st.caption(f"Category: {post.category} | written by {post.generated_by}")
                         st.code(final_caption(post), language=None)  # copy button included
@@ -435,9 +445,13 @@ def page_publish() -> None:
         else:
             st.info("Not connected yet. Paste your Instagram access token below.")
         token = st.text_input("Access token", type="password", help="Kept only on this computer.")
+        account_id = st.text_input(
+            "Instagram account ID (optional)",
+            help="From Meta Business settings -> Accounts -> Instagram accounts.",
+        )
         if token and st.button("Connect"):
             try:
-                connected = connect(token)
+                connected = connect(token, account_id or None)
                 notify(f"\u2705 Connected to @{connected.username}")
                 st.rerun()
             except InstagramError as exc:
@@ -522,9 +536,118 @@ def page_publish() -> None:
                     st.rerun()
 
 
+# ---------------------------------------------------------------- Analytics
+def page_analytics() -> None:
+    st.header("Analytics")
+    st.caption(
+        f"Numbers update automatically every {settings.analytics_interval_hours:g} hours "
+        "while the worker runs."
+    )
+    if st.button("Update numbers now"):
+        start_task("__analytics__", "Collect analytics", ["analytics-collect", "--force"])
+        st.rerun()
+    task = runner.get("__analytics__")
+    if task and task.running:
+        st.info("Collecting numbers from Instagram...")
+
+    report = build_report()
+    if report.table.empty:
+        st.info("No published Reels yet. Publish your first Reel on the Publish page.")
+        return
+    t = report.totals
+    cols = st.columns(5)
+    cols[0].metric("Reels", f"{t['posts']:.0f}")
+    cols[1].metric("Views", f"{t['views']:,.0f}")
+    cols[2].metric("Likes", f"{t['likes']:,.0f}")
+    cols[3].metric("Saves", f"{t['saved']:,.0f}")
+    cols[4].metric("Engagement", f"{t['median_engagement_rate']:.1%}")
+
+    st.subheader("Suggestions")
+    for advice in report.advice:
+        with st.container(border=True):
+            st.markdown(f"**{advice.title}**  \n{advice.detail}")
+            st.caption(f"{advice.strength} \u00b7 based on {advice.based_on} posts")
+    for note in report.notes:
+        st.info(note)
+
+    data = report.table[report.table["collected"]]
+    if not data.empty:
+        st.subheader("Views per Reel")
+        chart = data.set_index("title")[["views"]].fillna(0)
+        st.bar_chart(chart)
+    st.subheader("All Reels")
+    show = report.table[
+        [
+            "posted",
+            "title",
+            "views",
+            "reach",
+            "likes",
+            "comments",
+            "saved",
+            "shares",
+            "engagement_rate",
+            "watch_ratio",
+            "duration",
+            "kind",
+            "permalink",
+        ]
+    ]
+    st.dataframe(
+        show,
+        hide_index=True,
+        use_container_width=True,
+        column_config={
+            "permalink": st.column_config.LinkColumn("Link", display_text="Open"),
+            "engagement_rate": st.column_config.NumberColumn("Engagement", format="percent"),
+            "watch_ratio": st.column_config.NumberColumn("Watched", format="percent"),
+        },
+    )
+
+
 # ---------------------------------------------------------------- Overview
+def autopilot_panel() -> None:
+    state = load_state()
+    with st.container(border=True):
+        st.subheader("Autopilot")
+        beat = state.get("heartbeat")
+        alive = False
+        if beat:
+            from datetime import UTC, datetime
+
+            age = (datetime.now(UTC) - datetime.fromisoformat(beat)).total_seconds()
+            alive = age < 120
+        if state.get("paused"):
+            st.warning("Paused")
+        elif alive:
+            st.success("Running in the background")
+        else:
+            st.error("Not running. Start it with scripts\\install_autostart.ps1")
+        st.caption(
+            f"Mode: {settings.autopilot_mode} | inbox folder: {settings.inbox_dir} | "
+            f"weekly report: {settings.weekly_report_day} {settings.weekly_report_time}"
+        )
+        c1, c2 = st.columns(2)
+        if state.get("paused"):
+            if c1.button("Resume", type="primary"):
+                update_state(paused=False)
+                st.rerun()
+        elif c1.button("Pause"):
+            update_state(paused=True)
+            st.rerun()
+        if c2.button("Make weekly report now"):
+            save_weekly_report(build_weekly_text())
+            notify("\U0001f4dd Weekly report saved")
+            st.rerun()
+    latest = latest_weekly_report()
+    if latest:
+        with st.expander(f"Latest weekly report ({latest[0].name})"):
+            st.text(latest[1])
+
+
 def page_overview() -> None:
     st.header("Overview")
+    autopilot_panel()
     numbers = stats()
     cols = st.columns(4)
     cols[0].metric("Videos", numbers["videos"])
@@ -552,13 +675,17 @@ if "notice" in st.session_state:
     st.toast(st.session_state.pop("notice"))
 
 st.sidebar.title("\U0001f3ac AutoReel AI")
-page = st.sidebar.radio("Go to", ["Videos & clips", "Add video", "Publish", "Overview"])
+page = st.sidebar.radio(
+    "Go to", ["Videos & clips", "Add video", "Publish", "Analytics", "Overview"]
+)
 st.sidebar.caption("Local, free, and private: everything runs on this computer.")
 
 if page == "Add video":
     page_add_video()
 elif page == "Publish":
     page_publish()
+elif page == "Analytics":
+    page_analytics()
 elif page == "Overview":
     page_overview()
 else:

@@ -247,26 +247,72 @@ def test_dry_run_changes_nothing(ready_video):
 # ------------------------------------------------------------------ account + client
 class FakeClient:
     refreshed = 0
+    pages = [{"id": "1789", "username": "the.story.loop"}]
 
-    def __init__(self, token, version):
+    def __init__(self, token, version, host="graph.facebook.com"):
         self.token = token
+        self.host = host
+
+    @property
+    def uses_instagram_login(self):
+        return self.host == "graph.instagram.com"
 
     def me(self):
         return {"user_id": "1789", "username": "the.story.loop"}
+
+    def account_info(self, ig_id):
+        return {"id": ig_id, "username": "the.story.loop"}
+
+    def find_instagram_accounts(self):
+        return FakeClient.pages
 
     def refresh_token(self):
         FakeClient.refreshed += 1
         return {"access_token": "new-token"}
 
 
-def test_connect_saves_account_and_refreshes_old_token(app_env):
-    account = connect("tok", client_cls=FakeClient)
-    assert account.username == "the.story.loop"
-    assert load_account().user_id == "1789"
+def test_unified_login_with_account_id(app_env):
+    account = connect("EAA-token", "1789", client_cls=FakeClient)
+    assert (account.user_id, account.username) == ("1789", "the.story.loop")
+    assert load_account().host == "graph.facebook.com"
+
+
+def test_unified_login_finds_account_automatically(app_env):
+    assert connect("EAA-token", client_cls=FakeClient).user_id == "1789"
+    FakeClient.pages = []
+    try:
+        with pytest.raises(InstagramError, match="AUTOREEL_INSTAGRAM_ACCOUNT_ID"):
+            connect("EAA-token", client_cls=FakeClient)
+    finally:
+        FakeClient.pages = [{"id": "1789", "username": "the.story.loop"}]
+
+
+def test_system_user_token_is_never_refreshed(app_env):
+    account = connect("EAA-token", "1789", client_cls=FakeClient)
+    account.saved_at = datetime.now(UTC) - timedelta(days=90)
+    save_account(account)
+    before = FakeClient.refreshed
+    client, same = get_client(client_cls=FakeClient)
+    assert FakeClient.refreshed == before and same.access_token == "EAA-token"
+
+
+def test_instagram_login_token_is_refreshed_when_old(app_env, monkeypatch):
+    from autoreel.config import get_settings
+
+    monkeypatch.setenv("AUTOREEL_INSTAGRAM_API_HOST", "graph.instagram.com")
+    get_settings.cache_clear()
+    account = connect("IG-token", client_cls=FakeClient)
+    assert account.host == "graph.instagram.com"
     account.saved_at = datetime.now(UTC) - timedelta(days=8)
     save_account(account)
     client, refreshed = get_client(client_cls=FakeClient)
     assert refreshed.access_token == "new-token" and client.token == "new-token"
+    get_settings.cache_clear()
+
+
+def test_client_uses_the_right_host():
+    assert InstagramClient("t").host == "graph.facebook.com"
+    assert InstagramClient("t", host="https://graph.instagram.com/").uses_instagram_login
 
 
 def test_instagram_errors_are_classified():
@@ -314,3 +360,13 @@ def test_chosen_time_is_used_exactly_even_with_seconds(ready_video):
     outcomes = schedule_clips(ready_video, start_at=chosen)
     assert outcomes[0].when == chosen.replace(second=0, microsecond=0)
     assert outcomes[1].when > outcomes[0].when  # the rest go to the next free slots
+
+
+def test_clip_with_empty_caption_is_not_ready(ready_video):
+    from autoreel.models import PostMetadata
+
+    with session_scope() as session:
+        for post in session.query(PostMetadata).all():
+            post.caption = ""
+    with pytest.raises(ScheduleError, match="No clips ready"):
+        schedule_clips(ready_video)

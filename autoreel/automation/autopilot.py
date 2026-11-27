@@ -1,0 +1,227 @@
+"""Autopilot: one background program that does everything on its own.
+
+- posts scheduled Reels on time (every minute)
+- collects Instagram numbers (every few hours)
+- processes videos dropped into data/inbox
+- sends the weekly report and answers Telegram commands
+
+Start it with: python -m autoreel.cli autopilot
+(or let Windows start it automatically: scripts/install_autostart.ps1)
+"""
+
+import logging
+import threading
+import time
+from datetime import UTC, datetime
+from datetime import time as dtime
+
+from autoreel.analytics.collector import collect_metrics
+from autoreel.analytics.report import build_report
+from autoreel.automation.pipeline import find_new_videos, process_video_file
+from autoreel.automation.state import heartbeat, is_paused, load_state, update_state
+from autoreel.automation.telegram import Notifier, TelegramBot, TelegramError, saved_chat_id
+from autoreel.automation.weekly import build_weekly_text, save_weekly_report
+from autoreel.config import Settings, get_settings
+from autoreel.publish.account import get_client, load_account
+from autoreel.publish.instagram import InstagramError
+from autoreel.publish.publisher import run_due
+from autoreel.publish.scheduler import as_local, list_queue
+
+log = logging.getLogger(__name__)
+
+DAYS = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
+PUBLISH_EVERY = 60  # seconds
+INBOX_EVERY = 60
+
+HELP = (
+    "AutoReel commands:\n"
+    "/status - is everything running?\n"
+    "/queue - posts coming up\n"
+    "/stats - views, likes and saves\n"
+    "/report - weekly report now\n"
+    "/pause - stop posting and processing\n"
+    "/resume - start again\n"
+    "/help - this list"
+)
+
+
+def weekly_report_due(now_local: datetime, last_sent: str | None, settings: Settings) -> bool:
+    day = DAYS.index(settings.weekly_report_day.strip().lower())
+    hour, minute = (int(x) for x in settings.weekly_report_time.split(":"))
+    return (
+        now_local.weekday() == day
+        and now_local.time() >= dtime(hour, minute)
+        and last_sent != now_local.date().isoformat()
+    )
+
+
+def status_text(settings: Settings) -> str:
+    state = load_state(settings)
+    account = load_account(settings)
+    waiting = list_queue(include_done=False)
+    lines = [
+        "AutoReel status",
+        "Autopilot: " + ("PAUSED" if state.get("paused") else "running"),
+        "Instagram: " + (f"@{account.username}" if account else "not connected"),
+        "Mode: " + settings.autopilot_mode,
+        f"Posts waiting: {len(waiting)}",
+    ]
+    if waiting:
+        nxt = waiting[0]
+        lines.append(f"Next: {as_local(nxt.scheduled_at):%a %d %b %H:%M} - {nxt.title}")
+    inbox = list(settings.inbox_dir.glob("*")) if settings.inbox_dir.exists() else []
+    lines.append(f"Videos in inbox: {len([p for p in inbox if p.is_file()])}")
+    return "\n".join(lines)
+
+
+def queue_text() -> str:
+    waiting = list_queue(include_done=False)
+    if not waiting:
+        return "Nothing scheduled."
+    return "Coming up:\n" + "\n".join(
+        f"- {as_local(p.scheduled_at):%a %d %b %H:%M}  {p.title}" for p in waiting[:15]
+    )
+
+
+def stats_text() -> str:
+    report = build_report()
+    if report.table.empty:
+        return "No published Reels yet."
+    t = report.totals
+    return (
+        f"Reels: {t['posts']:.0f}\nViews: {t['views']:.0f}\nLikes: {t['likes']:.0f}\n"
+        f"Saves: {t['saved']:.0f}\nShares: {t['shares']:.0f}\n"
+        f"Median engagement: {t['median_engagement_rate']:.1%}"
+    )
+
+
+def handle_command(text: str, settings: Settings) -> str:
+    command = text.strip().split()[0].split("@")[0].lower() if text.strip() else ""
+    if command == "/pause":
+        update_state(settings, paused=True)
+        return "Paused. Nothing will be posted or processed until /resume."
+    if command == "/resume":
+        update_state(settings, paused=False)
+        return "Running again."
+    if command == "/status":
+        return status_text(settings)
+    if command == "/queue":
+        return queue_text()
+    if command == "/stats":
+        return stats_text()
+    if command == "/report":
+        return build_weekly_text(settings=settings)
+    return HELP
+
+
+class Autopilot:
+    def __init__(self, settings: Settings | None = None, printer=print) -> None:
+        self.settings = settings or get_settings()
+        self.notify = Notifier.from_settings(self.settings)
+        self.print = printer
+        self.stop_event = threading.Event()
+        self.last_publish = 0.0
+        self.last_inbox = 0.0
+
+    # --------------------------------------------------------------- light jobs
+    def publish_due(self) -> None:
+        if load_account(self.settings) is None:
+            return
+        try:
+            client, account = get_client(self.settings)
+        except InstagramError as exc:
+            self.print(f"[WAIT] {exc}")
+            return
+        for r in run_due(client, account.user_id):
+            if r.status == "published":
+                self.print(f"[POSTED] {r.title} {r.permalink or ''}")
+                self.notify.send(f"Posted: {r.title}\n{r.permalink or ''}")
+            elif r.status == "failed":
+                self.print(f"[FAILED] {r.title}: {r.message}")
+                self.notify.send(f"Could not post: {r.title}\n{r.message[:300]}")
+        try:
+            stats = collect_metrics(client, settings=self.settings)
+            if stats.collected:
+                self.print(f"[STATS] updated {stats.collected} Reel(s)")
+        except InstagramError as exc:
+            self.print(f"[STATS] skipped: {exc}")
+
+    def weekly_report(self) -> None:
+        now_local = datetime.now().astimezone()
+        if not weekly_report_due(
+            now_local, load_state(self.settings).get("last_weekly"), self.settings
+        ):
+            return
+        text = build_weekly_text(settings=self.settings)
+        path = save_weekly_report(text, self.settings)
+        update_state(self.settings, last_weekly=now_local.date().isoformat())
+        self.print(f"[REPORT] weekly report saved: {path}")
+        self.notify.send(text)
+
+    def poll_telegram(self, wait: int) -> None:
+        if not self.notify.enabled:
+            time.sleep(wait)
+            return
+        offset = load_state(self.settings).get("telegram_offset")
+        try:
+            updates = self.notify.bot.updates(offset, wait=wait)
+        except TelegramError as exc:
+            self.print(f"[TELEGRAM] {exc}")
+            time.sleep(wait)
+            return
+        for update in updates:
+            update_state(self.settings, telegram_offset=update["update_id"] + 1)
+            message = update.get("message") or {}
+            if str((message.get("chat") or {}).get("id")) != str(self.notify.chat_id):
+                continue  # ignore everyone except you
+            reply = handle_command(message.get("text", ""), self.settings)
+            self.notify.send(reply)
+
+    def light_loop(self) -> None:
+        while not self.stop_event.is_set():
+            heartbeat(self.settings)
+            try:
+                if time.monotonic() - self.last_publish >= PUBLISH_EVERY:
+                    self.last_publish = time.monotonic()
+                    if not is_paused(self.settings):
+                        self.publish_due()
+                self.weekly_report()
+            except Exception as exc:  # never stop because of one problem
+                log.exception("Autopilot error")
+                self.print(f"[ERROR] {exc}")
+            self.poll_telegram(wait=20)
+
+    # --------------------------------------------------------------- heavy job
+    def inbox_loop(self) -> None:
+        while not self.stop_event.is_set():
+            if not is_paused(self.settings):
+                for path in find_new_videos(self.settings):
+                    self.print(f"[INBOX] processing {path.name} (this can take a while)")
+                    self.notify.send(f"New video found: {path.name}. Processing started.")
+                    result = process_video_file(path, self.settings)
+                    status = "Done" if result.ok else "Problem"
+                    self.print(f"[INBOX] {status}: {path.name}: {result.message}")
+                    self.notify.send(f"{status}: {path.name}\n{result.message}")
+            self.stop_event.wait(INBOX_EVERY)
+
+    def run(self) -> None:
+        self.print("Autopilot started.")
+        self.notify.send("AutoReel Autopilot started. Send /help for commands.")
+        inbox = threading.Thread(target=self.inbox_loop, daemon=True)
+        inbox.start()
+        try:
+            self.light_loop()
+        finally:
+            self.stop_event.set()
+
+
+def started_at() -> str:
+    return datetime.now(UTC).isoformat()
+
+
+def telegram_ready(settings: Settings | None = None) -> bool:
+    settings = settings or get_settings()
+    return bool(settings.telegram_bot_token and saved_chat_id(settings))
+
+
+__all__ = ["Autopilot", "TelegramBot", "handle_command", "weekly_report_due"]

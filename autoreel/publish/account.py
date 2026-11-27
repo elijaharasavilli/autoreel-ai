@@ -1,7 +1,8 @@
-"""Connect an Instagram account and keep its access token fresh.
+"""Connect an Instagram account and keep its access token working.
 
 The token is saved in data/secrets/instagram.json (data/ is never committed).
-Long-lived Instagram tokens last 60 days; we refresh them automatically.
+- Unified login system-user tokens never expire.
+- Instagram-login tokens last 60 days; we refresh them automatically.
 """
 
 import json
@@ -16,10 +17,11 @@ REFRESH_AFTER = timedelta(days=7)
 
 @dataclass
 class Account:
-    user_id: str
+    user_id: str  # Instagram account ID used for publishing
     username: str
     access_token: str
     saved_at: datetime
+    host: str = "graph.facebook.com"
 
 
 def _store(settings: Settings):
@@ -36,6 +38,7 @@ def save_account(account: Account, settings: Settings | None = None) -> None:
                 "username": account.username,
                 "access_token": account.access_token,
                 "saved_at": account.saved_at.isoformat(),
+                "host": account.host,
             }
         ),
         encoding="utf-8",
@@ -52,20 +55,48 @@ def load_account(settings: Settings | None = None) -> Account | None:
         data["username"],
         data["access_token"],
         datetime.fromisoformat(data["saved_at"]),
+        data.get("host", "graph.instagram.com"),
     )
 
 
-def connect(token: str | None = None, settings: Settings | None = None, client_cls=InstagramClient):
+def _make_client(client_cls, token: str, settings: Settings, host: str):
+    return client_cls(token, settings.instagram_api_version, host=host)
+
+
+def connect(
+    token: str | None = None,
+    account_id: str | None = None,
+    settings: Settings | None = None,
+    client_cls=InstagramClient,
+) -> Account:
     """Check the token with Instagram and remember the account."""
     settings = settings or get_settings()
     token = (token or settings.instagram_access_token).strip()
+    account_id = (account_id or settings.instagram_account_id).strip()
+    host = settings.instagram_api_host
     if not token:
         raise InstagramError(
             "No token given. Put AUTOREEL_INSTAGRAM_ACCESS_TOKEN in .env or paste it."
         )
-    client = client_cls(token, settings.instagram_api_version)
-    me = client.me()
-    account = Account(str(me["user_id"]), me.get("username", ""), token, datetime.now(UTC))
+    client = _make_client(client_cls, token, settings, host)
+
+    if account_id:
+        info = client.account_info(account_id)
+        user_id, username = str(info.get("id", account_id)), info.get("username", "")
+    elif client.uses_instagram_login:
+        me = client.me()
+        user_id, username = str(me["user_id"]), me.get("username", "")
+    else:
+        found = client.find_instagram_accounts()
+        if len(found) != 1:
+            raise InstagramError(
+                "Could not find your Instagram account ID automatically. Add "
+                "AUTOREEL_INSTAGRAM_ACCOUNT_ID to .env (Meta Business settings -> "
+                "Accounts -> Instagram accounts shows the ID)."
+            )
+        user_id, username = str(found[0]["id"]), found[0].get("username", "")
+
+    account = Account(user_id, username, token, datetime.now(UTC), host)
     save_account(account, settings)
     return account
 
@@ -76,14 +107,14 @@ def get_client(settings: Settings | None = None, client_cls=InstagramClient):
     account = load_account(settings)
     if account is None:
         raise InstagramError("Instagram is not connected. Run: python -m autoreel.cli ig-connect")
-    client = client_cls(account.access_token, settings.instagram_api_version)
-    if datetime.now(UTC) - account.saved_at > REFRESH_AFTER:
+    client = _make_client(client_cls, account.access_token, settings, account.host)
+    if client.uses_instagram_login and datetime.now(UTC) - account.saved_at > REFRESH_AFTER:
         try:
             fresh = client.refresh_token()
             account.access_token = fresh["access_token"]
             account.saved_at = datetime.now(UTC)
             save_account(account, settings)
-            client = client_cls(account.access_token, settings.instagram_api_version)
+            client = _make_client(client_cls, account.access_token, settings, account.host)
         except (InstagramError, KeyError):
             pass  # the old token still works until it expires; try again next time
     return client, account

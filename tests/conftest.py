@@ -34,6 +34,10 @@ def app_env(tmp_path, monkeypatch):
     """Point the app at a temporary data folder and a fresh database."""
     monkeypatch.setenv("AUTOREEL_DATA_DIR", str(tmp_path / "data"))
     monkeypatch.delenv("AUTOREEL_DATABASE_URL", raising=False)
+    # Tests must never use your real Instagram settings from .env
+    monkeypatch.setenv("AUTOREEL_INSTAGRAM_ACCESS_TOKEN", "")
+    monkeypatch.setenv("AUTOREEL_INSTAGRAM_ACCOUNT_ID", "")
+    monkeypatch.setenv("AUTOREEL_INSTAGRAM_API_HOST", "graph.facebook.com")
     get_settings.cache_clear()
     reset_engine()
     init_db()

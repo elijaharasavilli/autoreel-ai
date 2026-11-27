@@ -36,3 +36,20 @@ def test_deleting_video_deletes_its_jobs():
         session.delete(video)
         session.commit()
         assert session.query(Job).count() == 0
+
+
+def test_local_times_are_saved_correctly():
+    from datetime import UTC, datetime, timedelta, timezone
+
+    india = timezone(timedelta(hours=5, minutes=30))
+    local = datetime(2026, 11, 28, 19, 0, tzinfo=india)
+    with make_session() as session:
+        video = Video(original_filename="a.mp4", stored_path="a.mp4", created_at=local)
+        session.add(video)
+        session.commit()
+        session.expire_all()
+        saved = session.get(Video, video.id).created_at
+        assert saved == local  # the same moment in time
+        assert saved.tzinfo is not None
+        assert saved.astimezone(india).hour == 19
+        assert saved.astimezone(UTC).hour == 13

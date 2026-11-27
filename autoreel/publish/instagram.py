@@ -1,4 +1,8 @@
-"""Small client for the Instagram API with Instagram Login (graph.instagram.com).
+"""Small client for the Instagram API.
+
+Works with both Meta setups:
+- Unified login / Facebook login (graph.facebook.com), used by new apps
+- Instagram login (graph.instagram.com), used by older apps
 
 Flow for a Reel: create container (Instagram downloads the video from a
 public URL) -> wait until it is FINISHED -> publish -> read the permalink.
@@ -10,7 +14,8 @@ import urllib.parse
 import urllib.request
 from typing import Any
 
-BASE_URL = "https://graph.instagram.com"
+FACEBOOK_HOST = "graph.facebook.com"
+INSTAGRAM_HOST = "graph.instagram.com"
 TRANSIENT_CODES = {1, 2, 4, 17, 341, 9004, 2207001, 2207003, 2207020, 2207032}
 
 
@@ -22,15 +27,27 @@ class InstagramError(Exception):
 
 
 class InstagramClient:
-    def __init__(self, access_token: str, version: str = "v25.0", timeout: float = 60) -> None:
+    def __init__(
+        self,
+        access_token: str,
+        version: str = "v25.0",
+        timeout: float = 60,
+        host: str = FACEBOOK_HOST,
+    ) -> None:
         if not access_token:
             raise InstagramError("No Instagram access token. Connect your account first.")
         self.token = access_token
         self.version = version
         self.timeout = timeout
+        self.host = host.removeprefix("https://").strip("/")
+
+    @property
+    def uses_instagram_login(self) -> bool:
+        return self.host == INSTAGRAM_HOST
 
     def _call(self, method: str, path: str, params: dict | None = None, versioned=True) -> dict:
-        base = f"{BASE_URL}/{self.version}" if versioned else BASE_URL
+        root = f"https://{self.host}"
+        base = f"{root}/{self.version}" if versioned else root
         url = f"{base}/{path.lstrip('/')}"
         data = None
         params = {k: v for k, v in (params or {}).items() if v is not None}
@@ -68,8 +85,21 @@ class InstagramClient:
 
     # -- account
     def me(self) -> dict[str, Any]:
-        """Returns user_id (the Instagram professional account ID) and username."""
+        """Instagram login only: returns user_id (Instagram account ID) and username."""
         return self._call("GET", "me", {"fields": "user_id,username"})
+
+    def account_info(self, ig_id: str) -> dict[str, Any]:
+        """Check an Instagram account ID works with this token."""
+        return self._call("GET", ig_id, {"fields": "id,username"})
+
+    def find_instagram_accounts(self) -> list[dict[str, Any]]:
+        """Unified/Facebook login: Instagram accounts linked to the token's Pages, if any."""
+        data = self._call(
+            "GET", "me/accounts", {"fields": "instagram_business_account{id,username}"}
+        ).get("data", [])
+        return [
+            p["instagram_business_account"] for p in data if p.get("instagram_business_account")
+        ]
 
     def refresh_token(self) -> dict[str, Any]:
         """Long-lived tokens last 60 days; refreshing gives a new 60 days."""
@@ -112,3 +142,52 @@ class InstagramClient:
 
     def media_info(self, media_id: str) -> dict[str, Any]:
         return self._call("GET", media_id, {"fields": "id,permalink,timestamp"})
+
+
+REEL_METRICS = [
+    "views",
+    "reach",
+    "likes",
+    "comments",
+    "saved",
+    "shares",
+    "total_interactions",
+    "ig_reels_avg_watch_time",
+    "ig_reels_video_view_total_time",
+]
+
+
+def _metric_value(item: dict[str, Any]) -> int | None:
+    values = item.get("values") or []
+    if values and isinstance(values[0], dict):
+        value = values[0].get("value")
+    else:
+        value = (item.get("total_value") or {}).get("value")
+    try:
+        return int(value) if value is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+def media_insights(client: "InstagramClient", media_id: str) -> dict[str, int | None]:
+    """Ask for all Reel metrics; if Meta rejects the list, ask one by one and skip failures.
+
+    Meta marks several Reel metrics as 'in development', so names can change.
+    """
+    try:
+        data = client._call("GET", f"{media_id}/insights", {"metric": ",".join(REEL_METRICS)})
+        return {i.get("name"): _metric_value(i) for i in data.get("data", [])}
+    except InstagramError as exc:
+        if exc.transient:
+            raise
+    results: dict[str, int | None] = {}
+    for metric in REEL_METRICS:
+        try:
+            data = client._call("GET", f"{media_id}/insights", {"metric": metric})
+        except InstagramError as exc:
+            if exc.transient:
+                raise
+            continue  # metric not available for this media or API version
+        for item in data.get("data", []):
+            results[item.get("name")] = _metric_value(item)
+    return results
