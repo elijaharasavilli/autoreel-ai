@@ -1,0 +1,17 @@
+# Python
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+.ruff_cache/
+
+# Secrets and local settings (never commit these)
+.env
+
+# Local data: videos, database, logs, outputs
+data/
+*.mp4
+*.mov
+*.mkv
+*.avi
+*.webm
