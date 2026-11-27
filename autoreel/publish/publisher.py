@@ -10,9 +10,12 @@ from pathlib import Path
 from autoreel.captions.service import final_caption, get_post
 from autoreel.config import Settings, get_settings
 from autoreel.database import session_scope
-from autoreel.models import PostStatus, ScheduledPost
+from autoreel.media.probe import probe_video
+from autoreel.media.tools import MediaError, find_tool, run_tool, short_error
+from autoreel.models import PostStatus, ScheduledPost, StoryPost
 from autoreel.publish.instagram import InstagramError
-from autoreel.publish.tunnel import public_url_for
+from autoreel.publish.tunnel import public_urls_for
+from autoreel.render.cover import make_cover
 
 log = logging.getLogger(__name__)
 
@@ -23,6 +26,9 @@ MAX_WAIT_SECONDS = 15 * 60
 STALE_AFTER = timedelta(minutes=30)
 
 
+STORY_MAX_SECONDS = 59.0  # Stories posted through the API are limited to about a minute
+
+
 @dataclass
 class PublishResult:
     post_id: str
@@ -30,6 +36,43 @@ class PublishResult:
     status: str  # published, retry, failed, dry-run
     message: str = ""
     permalink: str | None = None
+    story: str | None = None  # "posted", or why the Story was not posted
+
+
+def prepare_story_video(path: Path) -> Path:
+    """Stories must be short: longer clips get a copy cut to the first 59 seconds."""
+    if probe_video(path).duration_seconds <= STORY_MAX_SECONDS + 0.5:
+        return path
+    story = path.with_name(path.stem + ".story.mp4")
+    if story.exists() and story.stat().st_mtime >= path.stat().st_mtime:
+        return story
+    result = run_tool(
+        [
+            find_tool("ffmpeg"),
+            "-y",
+            "-v",
+            "error",
+            "-i",
+            str(path),
+            "-t",
+            f"{STORY_MAX_SECONDS:.0f}",
+            "-c",
+            "copy",
+            "-movflags",
+            "+faststart",
+            str(story),
+        ],
+        timeout=300,
+    )
+    if result.returncode != 0:
+        story.unlink(missing_ok=True)
+        raise MediaError(f"Could not make the Story version: {short_error(result.stderr)}")
+    return story
+
+
+def _save_story(post_id: str, status: str, media_id: str | None = None, error: str | None = None):
+    with session_scope() as session:
+        session.add(StoryPost(post_id=post_id, status=status, media_id=media_id, error=error))
 
 
 def _update(post_id: str, **fields) -> None:
@@ -57,7 +100,7 @@ def publish_post(
     post_id: str,
     client,
     ig_id: str,
-    url_provider: Callable = public_url_for,
+    url_provider: Callable = public_urls_for,
     settings: Settings | None = None,
     sleep=time.sleep,
     poll_seconds: float = POLL_SECONDS,
@@ -95,15 +138,39 @@ def publish_post(
         if used >= total:
             raise InstagramError(f"Daily Instagram limit reached ({used}/{total}).", transient=True)
 
+        cover = None
+        try:
+            cover = make_cover(clip_id, settings=settings)  # fresh cover with current text
+        except (MediaError, OSError) as exc:
+            log.warning("No cover for %s: %s", title, exc)
+        story_file, story_note = None, None
+        if settings.publish_also_story:
+            try:
+                story_file = prepare_story_video(path)
+            except (MediaError, OSError) as exc:
+                story_note = f"not posted ({exc})"
+        files = [path] + ([cover] if cover else []) + ([story_file] if story_file else [])
         provider_kwargs = (
-            {"cloudflared": settings.cloudflared_path} if url_provider is public_url_for else {}
+            {"cloudflared": settings.cloudflared_path} if url_provider is public_urls_for else {}
         )
-        with url_provider(path, **provider_kwargs) as video_url:
+        story_container = None
+        with url_provider(files, **provider_kwargs) as urls:
             container_id = client.create_reel(
-                ig_id, video_url, caption, settings.publish_share_to_feed
+                ig_id,
+                urls[0],
+                caption,
+                settings.publish_share_to_feed,
+                cover_url=urls[1] if cover else None,
+                thumb_offset_ms=1500,  # never the black first frame
             )
             _update(post_id, container_id=container_id, caption=caption)
             _wait_until_ready(client, container_id, sleep, poll_seconds, max_wait)
+            if story_file:
+                try:  # a Story problem must never stop the Reel
+                    story_container = client.create_story(ig_id, urls[-1])
+                    _wait_until_ready(client, story_container, sleep, poll_seconds, max_wait)
+                except InstagramError as exc:
+                    story_container, story_note = None, f"not posted ({exc})"
         media_id = client.publish(ig_id, container_id)
         try:
             permalink = client.media_info(media_id).get("permalink")
@@ -117,7 +184,16 @@ def publish_post(
             published_at=datetime.now(UTC),
             last_error=None,
         )
-        return PublishResult(post_id, title, "published", "Posted!", permalink)
+        if story_container:
+            try:
+                story_media = client.publish(ig_id, story_container)
+                _save_story(post_id, "published", media_id=story_media)
+                story_note = "posted"
+            except InstagramError as exc:
+                story_note = f"not posted ({exc})"
+        if story_note and story_note != "posted":
+            _save_story(post_id, "failed", error=story_note[:1000])
+        return PublishResult(post_id, title, "published", "Posted!", permalink, story_note)
     except Exception as exc:  # decide: try again later, or give up
         transient = getattr(exc, "transient", False) or not isinstance(exc, InstagramError)
         message = str(exc)[:1000]
@@ -165,7 +241,7 @@ def recover_stale(now: datetime | None = None) -> int:
 
 
 def run_due(
-    client, ig_id: str, url_provider: Callable = public_url_for, **kwargs
+    client, ig_id: str, url_provider: Callable = public_urls_for, **kwargs
 ) -> list[PublishResult]:
     """Publish every post whose time has come, one at a time."""
     recover_stale()

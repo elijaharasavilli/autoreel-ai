@@ -13,6 +13,8 @@ Runs fully locally and free: Python, FFmpeg, faster-whisper and Ollama.
 - [x] Phase 7: grounded Instagram captions, hashtag filtering, review flags, editable post text
 - [x] Phase 8: scheduled Instagram publishing (queue, worker, retries, duplicate protection, temporary public link)
 - [x] Phase 9: Instagram insights collection, analytics dashboard, evidence-based suggestions
+- [x] Stories: every Reel is also posted as a Story (clips over 59 s get a trimmed Story copy)
+- [x] Covers: auto-generated Reel cover images (real frame + big title + part badge)
 - [x] Autopilot: starts with Windows, inbox folder automation, Telegram control, weekly reports
 
 ## Setup (Windows PowerShell)
@@ -57,6 +59,7 @@ python -m autoreel.cli worker                                # post on schedule 
 python -m autoreel.cli analytics-collect                     # fetch Reel numbers now
 python -m autoreel.cli analytics                             # performance + suggestions
 python -m autoreel.cli autopilot                             # everything, automatically
+python -m autoreel.cli cover <clip_id>                       # remake a cover image
 python -m autoreel.cli telegram-setup                        # connect your Telegram bot
 python -m autoreel.cli weekly-report                         # weekly summary now
 ```

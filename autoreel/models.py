@@ -278,3 +278,16 @@ class PostMetrics(Base):
     avg_watch_ms: Mapped[int | None]
     total_watch_ms: Mapped[int | None]
     raw: Mapped[dict] = mapped_column(JSON, default=dict)
+
+
+class StoryPost(Base):
+    """The Story version of a published Reel (kept separate so old databases still work)."""
+
+    __tablename__ = "story_posts"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
+    post_id: Mapped[str] = mapped_column(ForeignKey("scheduled_posts.id", ondelete="CASCADE"))
+    status: Mapped[str] = mapped_column(String(16))  # "published" or "failed"
+    media_id: Mapped[str | None] = mapped_column(String(64))
+    error: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utcnow)

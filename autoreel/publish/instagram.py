@@ -118,7 +118,17 @@ class InstagramClient:
         return int(data.get("quota_usage", 0)), int(total)
 
     # -- publishing
-    def create_reel(self, ig_id: str, video_url: str, caption: str, share_to_feed: bool) -> str:
+    def create_reel(
+        self,
+        ig_id: str,
+        video_url: str,
+        caption: str,
+        share_to_feed: bool,
+        cover_url: str | None = None,
+        thumb_offset_ms: int | None = None,
+    ) -> str:
+        """cover_url: a JPEG shown as the Reel's cover. Without it, thumb_offset_ms picks a
+        frame (so the cover is never the black first frame of a fade-in)."""
         result = self._call(
             "POST",
             f"{ig_id}/media",
@@ -127,7 +137,16 @@ class InstagramClient:
                 "video_url": video_url,
                 "caption": caption,
                 "share_to_feed": "true" if share_to_feed else "false",
+                "cover_url": cover_url,
+                "thumb_offset": None if cover_url else thumb_offset_ms,
             },
+        )
+        return str(result["id"])
+
+    def create_story(self, ig_id: str, video_url: str) -> str:
+        """The same video as a Story (Stories have no caption)."""
+        result = self._call(
+            "POST", f"{ig_id}/media", {"media_type": "STORIES", "video_url": video_url}
         )
         return str(result["id"])
 

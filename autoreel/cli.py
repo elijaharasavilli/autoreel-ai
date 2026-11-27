@@ -477,6 +477,8 @@ def cmd_publish_now(args: argparse.Namespace) -> int:
     print("Publishing now (Instagram needs 1-5 minutes to process the video)...")
     result = publish_post(args.post_id, client, account.user_id)
     print(f"[{result.status.upper()}] {result.title} {result.permalink or result.message}")
+    if result.story:
+        print(f"Story: {result.story}")
     return 0 if result.status == "published" else 1
 
 
@@ -592,6 +594,18 @@ def cmd_resume(args: argparse.Namespace) -> int:
 
 def cmd_status(args: argparse.Namespace) -> int:
     print(status_text(get_settings()))
+    return 0
+
+
+def cmd_cover(args: argparse.Namespace) -> int:
+    from autoreel.render.cover import make_cover
+
+    try:
+        path = make_cover(args.clip_id)
+    except MediaError as exc:
+        print(f"[ERROR] {exc}")
+        return 1
+    print(f"Cover saved: {path}")
     return 0
 
 
@@ -736,6 +750,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("analytics", help="show performance and suggestions")
     p.set_defaults(func=cmd_analytics)
+
+    p = sub.add_parser("cover", help="make (or refresh) the cover image of a clip")
+    p.add_argument("clip_id")
+    p.set_defaults(func=cmd_cover)
 
     p = sub.add_parser("autopilot", help="run everything automatically in the background")
     p.set_defaults(func=cmd_autopilot)

@@ -206,6 +206,14 @@ def _render_one(
         partial.unlink(missing_ok=True)
         status, error = "failed", str(exc)
 
+    if status == "done":
+        try:
+            from autoreel.render.cover import make_cover
+
+            make_cover(clip.id, output=output.with_suffix(".jpg"), rs=rs)
+        except (MediaError, OSError) as exc:  # the video is fine even without a cover
+            log.warning("Cover failed for %s: %s", output.name, exc)
+
     info = None
     if status == "done":
         try:

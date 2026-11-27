@@ -384,6 +384,9 @@ def clip_cards(video: VideoRow) -> None:
             with right:
                 render = renders.get(clip.id)
                 if render and Path(render.output_path).exists():
+                    cover = Path(render.output_path).with_suffix(".jpg")
+                    if cover.exists():
+                        st.image(str(cover), caption="Cover", width=160)
                     st.video(render.output_path)
                     with open(render.output_path, "rb") as f:
                         st.download_button(
@@ -432,6 +435,22 @@ def page_videos() -> None:
 
 # ---------------------------------------------------------------- Publish
 WORKER_KEY = "__publishing_worker__"
+
+
+def story_status(post_id: str) -> str | None:
+    from autoreel.database import session_scope
+    from autoreel.models import StoryPost
+
+    with session_scope() as session:
+        row = (
+            session.query(StoryPost)
+            .filter_by(post_id=post_id)
+            .order_by(StoryPost.created_at.desc())
+            .first()
+        )
+        if row is None:
+            return None
+        return "posted" if row.status == "published" else (row.error or "not posted")
 
 
 def page_publish() -> None:
@@ -514,6 +533,9 @@ def page_publish() -> None:
             )
             if post.permalink:
                 st.markdown(f"[Open on Instagram]({post.permalink})")
+            story = story_status(post.id)
+            if story:
+                st.caption(f"Story: {story}")
             if post.last_error and post.status.value != "published":
                 st.caption(f"Note: {post.last_error[:200]}")
             if post.status.value == "scheduled":

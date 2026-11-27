@@ -134,8 +134,9 @@ class Autopilot:
             return
         for r in run_due(client, account.user_id):
             if r.status == "published":
-                self.print(f"[POSTED] {r.title} {r.permalink or ''}")
-                self.notify.send(f"Posted: {r.title}\n{r.permalink or ''}")
+                story = f"\nStory: {r.story}" if r.story else ""
+                self.print(f"[POSTED] {r.title} {r.permalink or ''}{story}")
+                self.notify.send(f"Posted: {r.title}\n{r.permalink or ''}{story}")
             elif r.status == "failed":
                 self.print(f"[FAILED] {r.title}: {r.message}")
                 self.notify.send(f"Could not post: {r.title}\n{r.message[:300]}")

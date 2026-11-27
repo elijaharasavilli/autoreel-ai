@@ -30,6 +30,7 @@ If it says "Access is denied", open PowerShell as Administrator and run it again
 To undo: `powershell -ExecutionPolicy Bypass -File scripts\uninstall_autostart.ps1`
 
 ## 3. Choose how automatic it is (`.env`)
+- `AUTOREEL_PUBLISH_ALSO_STORY=true` - also post every Reel as a Story (set `false` to stop).
 - `AUTOREEL_AUTOPILOT_MODE=review` - waits for you to approve clips (safer, default).
 - `AUTOREEL_AUTOPILOT_MODE=full` - approves the best clips (score >= `AUTOPILOT_MIN_SCORE`,
   no warning flags, max `AUTOPILOT_MAX_CLIPS_PER_VIDEO`), renders and schedules them.

@@ -57,6 +57,7 @@ class Settings(BaseSettings):
     publish_times: str = "10:00,18:00"  # daily posting times on this computer's clock
     publish_max_per_day: int = 2
     publish_share_to_feed: bool = True
+    publish_also_story: bool = True  # also post every Reel's video as a Story
     cloudflared_path: str = "cloudflared"
 
     # Analytics

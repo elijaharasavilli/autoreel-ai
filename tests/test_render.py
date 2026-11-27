@@ -74,3 +74,26 @@ def test_only_approved_clips_by_default(planned):
     assert [r.clip_id for r in results] == [chosen]
     with session_scope() as session:
         assert session.query(Render).filter_by(clip_id=chosen, status="done").count() == 1
+
+
+def test_render_also_makes_a_cover(planned):
+    from PIL import Image
+
+    results = render_clips(planned, RenderSettings(**SMALL), include_all=True)
+    cover = results[0].output_path.with_suffix(".jpg")
+    assert cover.exists()
+    with Image.open(cover) as img:
+        assert img.size == (270, 480)
+        top = img.crop((0, 0, 270, 40)).convert("L")
+        assert top.getextrema()[1] > 0  # not a blank image
+
+
+def test_cover_text_drops_part_prefix():
+    from types import SimpleNamespace
+
+    from autoreel.render.cover import cover_text_for
+
+    clip = SimpleNamespace(title="Part 2: Grandma's Cocoa", hook="Hook")
+    assert cover_text_for(clip, None) == "Grandma's Cocoa"
+    post = SimpleNamespace(thumbnail_text="Part 1: Sand Falls")
+    assert cover_text_for(clip, post) == "Sand Falls"

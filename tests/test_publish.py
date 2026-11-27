@@ -33,7 +33,7 @@ from autoreel.publish.scheduler import (
     reschedule_post,
     schedule_clips,
 )
-from autoreel.publish.tunnel import SingleFileServer, local_url_for
+from autoreel.publish.tunnel import SingleFileServer, local_urls_for
 from tests.planning_helpers import COOKING, CRICKET, make_sentences, make_transcript
 
 IST = datetime(2026, 11, 27, 9, 0).astimezone().tzinfo
@@ -50,17 +50,29 @@ class FakeInstagram:
         self.downloaded = []
         self.published = []
         self.captions = []
+        self.cover_urls = []
+        self.thumb_offsets = []
 
     def publishing_limit(self, ig_id):
         return self.used, 100
 
-    def create_reel(self, ig_id, video_url, caption, share_to_feed):
+    def create_reel(
+        self, ig_id, video_url, caption, share_to_feed, cover_url=None, thumb_offset_ms=None
+    ):
+        self.cover_urls.append(cover_url)
+        self.thumb_offsets.append(thumb_offset_ms)
         if self.fail:
             raise self.fail
         with urllib.request.urlopen(video_url, timeout=10) as response:
             self.downloaded.append(len(response.read()))
         self.captions.append(caption)
         return "container-1"
+
+    def create_story(self, ig_id, video_url):
+        if getattr(self, "story_fail", None):
+            raise self.story_fail
+        self.story_urls = getattr(self, "story_urls", []) + [video_url]
+        return "story-container"
 
     def container_status(self, container_id):
         code = self.statuses.pop(0) if len(self.statuses) > 1 else self.statuses[0]
@@ -170,7 +182,7 @@ def test_cancel_and_reschedule(ready_video):
 def test_publish_downloads_video_and_saves_permalink(ready_video):
     post_id = _one_post(ready_video)
     fake = FakeInstagram()
-    result = publish_post(post_id, fake, "ig1", local_url_for, sleep=lambda s: None)
+    result = publish_post(post_id, fake, "ig1", local_urls_for, sleep=lambda s: None)
 
     assert result.status == "published"
     assert fake.downloaded == [len(b"fake video bytes " * 1000)]
@@ -184,9 +196,9 @@ def test_publish_downloads_video_and_saves_permalink(ready_video):
 
 def test_post_is_never_published_twice(ready_video):
     post_id = _one_post(ready_video)
-    publish_post(post_id, FakeInstagram(), "ig1", local_url_for, sleep=lambda s: None)
+    publish_post(post_id, FakeInstagram(), "ig1", local_urls_for, sleep=lambda s: None)
     fake = FakeInstagram()
-    result = publish_post(post_id, fake, "ig1", local_url_for, sleep=lambda s: None)
+    result = publish_post(post_id, fake, "ig1", local_urls_for, sleep=lambda s: None)
     assert result.status == "skipped" and fake.published == []
 
 
@@ -196,7 +208,7 @@ def test_temporary_problem_retries_then_gives_up(ready_video):
     for expected in ["retry", "retry", "failed"]:
         with session_scope() as session:
             session.get(ScheduledPost, post_id).scheduled_at = datetime.now(UTC)
-        result = publish_post(post_id, FakeInstagram(fail=boom), "ig1", local_url_for)
+        result = publish_post(post_id, FakeInstagram(fail=boom), "ig1", local_urls_for)
         assert result.status == expected
     with session_scope() as session:
         assert session.get(ScheduledPost, post_id).attempts == 3
@@ -205,7 +217,7 @@ def test_temporary_problem_retries_then_gives_up(ready_video):
 def test_permanent_problem_fails_immediately(ready_video):
     post_id = _one_post(ready_video)
     result = publish_post(
-        post_id, FakeInstagram(statuses=["ERROR"]), "ig1", local_url_for, sleep=lambda s: None
+        post_id, FakeInstagram(statuses=["ERROR"]), "ig1", local_urls_for, sleep=lambda s: None
     )
     assert result.status == "failed"
     assert "could not process" in result.message
@@ -213,16 +225,16 @@ def test_permanent_problem_fails_immediately(ready_video):
 
 def test_daily_limit_waits_instead_of_failing(ready_video):
     post_id = _one_post(ready_video)
-    result = publish_post(post_id, FakeInstagram(used=100), "ig1", local_url_for)
+    result = publish_post(post_id, FakeInstagram(used=100), "ig1", local_urls_for)
     assert result.status == "retry"
 
 
 def test_run_due_publishes_only_due_posts(ready_video):
     outcomes = schedule_clips(ready_video)  # future slots
-    assert run_due(FakeInstagram(), "ig1", local_url_for, sleep=lambda s: None) == []
+    assert run_due(FakeInstagram(), "ig1", local_urls_for, sleep=lambda s: None) == []
     with session_scope() as session:
         session.get(ScheduledPost, outcomes[0].post_id).scheduled_at = datetime.now(UTC)
-    results = run_due(FakeInstagram(), "ig1", local_url_for, sleep=lambda s: None)
+    results = run_due(FakeInstagram(), "ig1", local_urls_for, sleep=lambda s: None)
     assert [r.status for r in results] == ["published"]
 
 
@@ -370,3 +382,77 @@ def test_clip_with_empty_caption_is_not_ready(ready_video):
             post.caption = ""
     with pytest.raises(ScheduleError, match="No clips ready"):
         schedule_clips(ready_video)
+
+
+def test_cover_is_sent_with_the_reel(ready_video, monkeypatch, tmp_path):
+    from PIL import Image
+
+    from autoreel.publish import publisher as pub
+
+    cover = tmp_path / "cover.jpg"
+    Image.new("RGB", (108, 192), "purple").save(cover)
+    monkeypatch.setattr(pub, "make_cover", lambda clip_id, settings=None: cover)
+    post_id = _one_post(ready_video)
+    fake = FakeInstagram()
+    assert (
+        publish_post(post_id, fake, "ig1", local_urls_for, sleep=lambda s: None).status
+        == "published"
+    )
+    assert fake.cover_urls[0] and fake.cover_urls[0].endswith("cover.jpg")
+    assert fake.downloaded  # the video was fetched through the same temporary link
+
+
+def test_without_cover_a_later_frame_is_used(ready_video):
+    post_id = _one_post(ready_video)  # fake source video: cover cannot be made
+    fake = FakeInstagram()
+    publish_post(post_id, fake, "ig1", local_urls_for, sleep=lambda s: None)
+    assert fake.cover_urls == [None]
+    assert fake.thumb_offsets == [1500]
+
+
+# ------------------------------------------------------------------ stories
+def _story_rows():
+    from autoreel.models import StoryPost
+
+    with session_scope() as session:
+        return [(r.status, r.media_id, r.error) for r in session.query(StoryPost).all()]
+
+
+def test_reel_is_also_posted_as_story(ready_video, monkeypatch):
+    from autoreel.publish import publisher as pub
+
+    monkeypatch.setattr(pub, "prepare_story_video", lambda path: path)
+    post_id = _one_post(ready_video)
+    fake = FakeInstagram()
+    result = publish_post(post_id, fake, "ig1", local_urls_for, sleep=lambda s: None)
+    assert result.status == "published" and result.story == "posted"
+    assert len(fake.published) == 2  # the Reel, then the Story
+    assert fake.story_urls[0].split("/")[-1] == fake.story_urls[0].split("/")[-1]
+    assert _story_rows() == [("published", "media-1", None)]
+
+
+def test_story_problem_never_stops_the_reel(ready_video, monkeypatch):
+    from autoreel.publish import publisher as pub
+
+    monkeypatch.setattr(pub, "prepare_story_video", lambda path: path)
+    post_id = _one_post(ready_video)
+    fake = FakeInstagram()
+    fake.story_fail = InstagramError("Stories not allowed")
+    result = publish_post(post_id, fake, "ig1", local_urls_for, sleep=lambda s: None)
+    assert result.status == "published"
+    assert result.story.startswith("not posted")
+    assert _story_rows()[0][0] == "failed"
+
+
+def test_story_can_be_turned_off(ready_video, monkeypatch):
+    from autoreel.config import get_settings
+    from autoreel.publish import publisher as pub
+
+    monkeypatch.setenv("AUTOREEL_PUBLISH_ALSO_STORY", "false")
+    get_settings.cache_clear()
+    monkeypatch.setattr(pub, "prepare_story_video", lambda path: path)
+    post_id = _one_post(ready_video)
+    fake = FakeInstagram()
+    result = publish_post(post_id, fake, "ig1", local_urls_for, sleep=lambda s: None)
+    assert result.story is None and len(fake.published) == 1
+    get_settings.cache_clear()

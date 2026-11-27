@@ -69,3 +69,15 @@ def test_read_wav_matches_extracted_audio(tmp_path):
 
     later = read_wav(wav_path, start=1.0)
     assert len(later) == pytest.approx(len(samples) - 16000, abs=10)
+
+
+def test_long_clip_gets_a_short_story_version(tmp_path):
+    from autoreel.media.probe import probe_video
+    from autoreel.publish.publisher import prepare_story_video
+
+    short = make_test_video(tmp_path / "short.mp4", seconds=5)
+    assert prepare_story_video(short) == short
+    long = make_test_video(tmp_path / "long.mp4", seconds=63, size="160x120")
+    story = prepare_story_video(long)
+    assert story != long and story.name == "long.story.mp4"
+    assert probe_video(story).duration_seconds <= 60.5

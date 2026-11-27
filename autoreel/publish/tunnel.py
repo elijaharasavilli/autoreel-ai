@@ -27,31 +27,33 @@ class TunnelError(Exception):
     pass
 
 
-class SingleFileServer:
-    """Serves exactly one file, supports Range requests (used by many downloaders)."""
+class FileServer:
+    """Serves only the given files, each at a secret random address. Supports Range requests."""
 
-    def __init__(self, file_path: Path) -> None:
-        self.file_path = Path(file_path)
+    def __init__(self, file_paths: list[Path]) -> None:
         self.secret = secrets.token_urlsafe(24)
-        self.url_path = f"/{self.secret}/{self.file_path.name}"
+        self.files = {f"/{self.secret}/{Path(f).name}": Path(f) for f in file_paths}
         self._server: ThreadingHTTPServer | None = None
 
+    def url_path_for(self, file_path: Path) -> str:
+        return f"/{self.secret}/{Path(file_path).name}"
+
     def start(self) -> int:
-        file_path, url_path = self.file_path, self.url_path
-        size = file_path.stat().st_size
-        content_type = mimetypes.guess_type(file_path.name)[0] or "application/octet-stream"
+        files = self.files
 
         class Handler(BaseHTTPRequestHandler):
             def log_message(self, *_args) -> None:  # keep the console quiet
                 pass
 
             def _send(self, with_body: bool) -> None:
-                if self.path.split("?", 1)[0] != url_path:
+                file_path = files.get(self.path.split("?", 1)[0])
+                if file_path is None or not file_path.exists():
                     self.send_error(404)
                     return
+                size = file_path.stat().st_size
+                content_type = mimetypes.guess_type(file_path.name)[0] or "application/octet-stream"
                 start, end = 0, size - 1
-                range_header = self.headers.get("Range", "")
-                match = re.match(r"bytes=(\d*)-(\d*)", range_header)
+                match = re.match(r"bytes=(\d*)-(\d*)", self.headers.get("Range", ""))
                 if match and (match.group(1) or match.group(2)):
                     if match.group(1):
                         start = int(match.group(1))
@@ -97,6 +99,15 @@ class SingleFileServer:
             self._server.shutdown()
             self._server.server_close()
             self._server = None
+
+
+class SingleFileServer(FileServer):
+    """FileServer for one file (kept for simple use)."""
+
+    def __init__(self, file_path: Path) -> None:
+        super().__init__([Path(file_path)])
+        self.file_path = Path(file_path)
+        self.url_path = self.url_path_for(file_path)
 
 
 class CloudflareTunnel:
@@ -168,27 +179,44 @@ def wait_until_reachable(url: str, expected_size: int, timeout: float = 90) -> N
 
 
 @contextmanager
-def public_url_for(file_path: Path, cloudflared: str = "cloudflared") -> Iterator[str]:
-    """Yield a temporary public https URL for one file; everything stops afterwards."""
-    server = SingleFileServer(file_path)
+def public_urls_for(
+    file_paths: list[Path], cloudflared: str = "cloudflared"
+) -> Iterator[list[str]]:
+    """Temporary public https URLs for the given files; everything stops afterwards."""
+    file_paths = [Path(f) for f in file_paths]
+    server = FileServer(file_paths)
     port = server.start()
     tunnel = CloudflareTunnel(cloudflared)
     try:
         base = tunnel.start(f"http://127.0.0.1:{port}")
-        url = base + server.url_path
-        wait_until_reachable(url, Path(file_path).stat().st_size)
-        yield url
+        urls = [base + server.url_path_for(f) for f in file_paths]
+        for url, path in zip(urls, file_paths, strict=True):
+            wait_until_reachable(url, path.stat().st_size)
+        yield urls
     finally:
         tunnel.stop()
         server.stop()
 
 
 @contextmanager
-def local_url_for(file_path: Path) -> Iterator[str]:
-    """Same as public_url_for but only on this computer (used by tests and dry runs)."""
-    server = SingleFileServer(file_path)
+def public_url_for(file_path: Path, cloudflared: str = "cloudflared") -> Iterator[str]:
+    with public_urls_for([Path(file_path)], cloudflared) as urls:
+        yield urls[0]
+
+
+@contextmanager
+def local_urls_for(file_paths: list[Path], **_ignored) -> Iterator[list[str]]:
+    """Same as public_urls_for but only on this computer (tests and dry runs)."""
+    file_paths = [Path(f) for f in file_paths]
+    server = FileServer(file_paths)
     port = server.start()
     try:
-        yield f"http://127.0.0.1:{port}{server.url_path}"
+        yield [f"http://127.0.0.1:{port}{server.url_path_for(f)}" for f in file_paths]
     finally:
         server.stop()
+
+
+@contextmanager
+def local_url_for(file_path: Path) -> Iterator[str]:
+    with local_urls_for([Path(file_path)]) as urls:
+        yield urls[0]
