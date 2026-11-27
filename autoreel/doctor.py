@@ -4,6 +4,7 @@ Checks Python, FFmpeg, FFprobe, Ollama and disk space, then creates
 the data folders and the database. Exit code 1 means something failed.
 """
 
+import importlib.util
 import json
 import shutil
 import subprocess
@@ -65,6 +66,16 @@ def check_ollama(url: str, model: str) -> None:
         )
 
 
+def check_whisper(settings) -> None:
+    if importlib.util.find_spec("faster_whisper") is None:
+        report("FAIL", "Whisper", "faster-whisper missing - run: pip install -r requirements.txt")
+    else:
+        detail = (
+            f"faster-whisper ready (model: {settings.whisper_model}, {settings.whisper_device})"
+        )
+        report("OK", "Whisper", detail)
+
+
 def check_disk(settings) -> None:
     settings.ensure_dirs()
     free_gb = shutil.disk_usage(settings.data_dir).free / 1024**3
@@ -80,6 +91,7 @@ def main() -> int:
     check_tool("ffmpeg")
     check_tool("ffprobe")
     check_ollama(settings.ollama_url, settings.ollama_model)
+    check_whisper(settings)
     check_disk(settings)
 
     try:

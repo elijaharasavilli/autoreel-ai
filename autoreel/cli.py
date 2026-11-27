@@ -1,7 +1,12 @@
 """Command line interface. Run:  python -m autoreel.cli --help"""
 
 import argparse
+import os
 import sys
+import time
+
+# Hide a harmless Hugging Face warning about symlinks on Windows.
+os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
 
 from autoreel.config import get_settings
 from autoreel.database import init_db, session_scope
@@ -11,6 +16,8 @@ from autoreel.media.audio import extract_audio
 from autoreel.media.probe import VideoInfo, check_video, probe_video
 from autoreel.media.tools import MediaError
 from autoreel.models import ProcessingMode, Video
+from autoreel.transcription.export import format_timestamp
+from autoreel.transcription.service import load_transcript, transcribe_video
 
 
 def fmt_duration(seconds: float) -> str:
@@ -91,6 +98,63 @@ def cmd_extract_audio(args: argparse.Namespace) -> int:
     return 0
 
 
+class ProgressPrinter:
+    """Prints one updating line: percent done and time left."""
+
+    def __init__(self) -> None:
+        self.started = time.monotonic()
+
+    def __call__(self, fraction: float) -> None:
+        elapsed = time.monotonic() - self.started
+        eta = ""
+        if 0.02 < fraction < 1:
+            remaining = elapsed * (1 - fraction) / fraction
+            eta = f" | about {fmt_duration(remaining)} left"
+        sys.stdout.write(f"\r  Transcribing: {fraction * 100:5.1f}%{eta}      ")
+        sys.stdout.flush()
+
+
+def cmd_transcribe(args: argparse.Namespace) -> int:
+    language = None if args.language == "auto" else args.language
+    print("Loading speech model (first time downloads about 460 MB)...")
+    try:
+        result = transcribe_video(
+            args.video_id, language=language, force=args.force, on_progress=ProgressPrinter()
+        )
+    except KeyboardInterrupt:
+        print("\nPaused. Run the same command again to continue where it stopped.")
+        return 130
+    print()
+
+    t = result.transcript
+    if result.from_cache:
+        print("Already transcribed (use --force to redo it).")
+    elif result.resumed_from:
+        print(f"Resumed from {fmt_duration(result.resumed_from)} and finished.")
+    print(f"  Language  : {t.language} ({t.language_probability:.0%} sure)")
+    print(f"  Sentences : {len(t.sentences)}   Words: {t.word_count}")
+    if t.processing_seconds and t.duration:
+        speed = t.duration / t.processing_seconds
+        print(f"  Time      : {fmt_duration(t.processing_seconds)} ({speed:.2f}x real time)")
+    print("  Files     :")
+    for path in result.files.values():
+        print(f"    {path}")
+    print("\nFirst sentences:")
+    for s in t.sentences[:5]:
+        print(f"  [{format_timestamp(s.start)[:8]}] {s.text}")
+    return 0
+
+
+def cmd_transcript(args: argparse.Namespace) -> int:
+    t = load_transcript(args.video_id)
+    sentences = t.sentences if args.limit <= 0 else t.sentences[: args.limit]
+    for s in sentences:
+        print(f"[{format_timestamp(s.start)[:8]} - {format_timestamp(s.end)[:8]}] {s.text}")
+    if len(sentences) < len(t.sentences):
+        print(f"... {len(t.sentences) - len(sentences)} more (use --limit 0 to show all)")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="autoreel", description="AutoReel AI command line")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -116,6 +180,21 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("extract-audio", help="save 16 kHz mono audio for transcription")
     p.add_argument("video_id")
     p.set_defaults(func=cmd_extract_audio)
+
+    p = sub.add_parser("transcribe", help="turn speech into timestamped text")
+    p.add_argument("video_id")
+    p.add_argument(
+        "--language",
+        default="auto",
+        help="auto (detect), en (English), te (Telugu), hi (Hindi), ...",
+    )
+    p.add_argument("--force", action="store_true", help="transcribe again even if done before")
+    p.set_defaults(func=cmd_transcribe)
+
+    p = sub.add_parser("transcript", help="show a finished transcript")
+    p.add_argument("video_id")
+    p.add_argument("--limit", type=int, default=20, help="sentences to show (0 = all)")
+    p.set_defaults(func=cmd_transcript)
     return parser
 
 

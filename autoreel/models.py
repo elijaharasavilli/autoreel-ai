@@ -86,3 +86,21 @@ class Job(Base):
     )
 
     video: Mapped[Video] = relationship(back_populates="jobs")
+
+
+class TranscriptRecord(Base):
+    """Summary of a finished transcript. The full text lives in transcript.json."""
+
+    __tablename__ = "transcripts"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
+    video_id: Mapped[str] = mapped_column(ForeignKey("videos.id", ondelete="CASCADE"), unique=True)
+    language: Mapped[str] = mapped_column(String(16))
+    language_probability: Mapped[float] = mapped_column(Float, default=0.0)
+    model_name: Mapped[str] = mapped_column(String(128))
+    json_path: Mapped[str] = mapped_column(String(1024))
+    segment_count: Mapped[int] = mapped_column(default=0)
+    sentence_count: Mapped[int] = mapped_column(default=0)
+    word_count: Mapped[int] = mapped_column(default=0)
+    processing_seconds: Mapped[float] = mapped_column(Float, default=0.0)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)

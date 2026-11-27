@@ -54,3 +54,18 @@ def test_extract_audio_fails_cleanly_without_audio(tmp_path):
         extract_audio(source, output)
     assert not output.exists()
     assert not (tmp_path / "audio.partial.wav").exists()
+
+
+def test_read_wav_matches_extracted_audio(tmp_path):
+    from autoreel.transcription.engine import read_wav
+
+    source = make_test_video(tmp_path / "talk.mp4", seconds=2)
+    wav_path = extract_audio(source, tmp_path / "audio.wav")
+
+    samples = read_wav(wav_path)
+    assert samples.dtype.name == "float32"
+    assert len(samples) == pytest.approx(32000, abs=3200)  # 2 s at 16 kHz
+    assert 0 < abs(samples).max() <= 1.0  # the beep is there, values in range
+
+    later = read_wav(wav_path, start=1.0)
+    assert len(later) == pytest.approx(len(samples) - 16000, abs=10)

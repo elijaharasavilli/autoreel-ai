@@ -3,6 +3,9 @@ pydantic>=2.7
 pydantic-settings>=2.3
 SQLAlchemy>=2.0.30
 
+# Phase 3: speech-to-text (runs locally on CPU)
+faster-whisper>=1.1
+
 # Development tools
 pytest>=8.0
 ruff>=0.5

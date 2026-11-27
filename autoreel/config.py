@@ -25,6 +25,9 @@ class Settings(BaseSettings):
 
     whisper_model: str = "small"
     whisper_compute_type: str = "int8"
+    whisper_device: str = "cpu"  # "cpu", "cuda" or "auto"
+    whisper_beam_size: int = 5  # lower = faster, higher = more accurate
+    whisper_cpu_threads: int = 0  # 0 = let the library decide
 
     log_level: str = "INFO"
 
