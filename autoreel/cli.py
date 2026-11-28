@@ -226,6 +226,7 @@ def cmd_plan(args: argparse.Namespace) -> int:
         print(f"[ERROR] {exc}")
         return 1
 
+    print(f"Split style: {args.split or settings.split_style}")
     print(
         f"Planning clips (mode: {mode.value}, {rules.min_seconds:.0f}-{rules.max_seconds:.0f}s, "
         f"preferred {rules.preferred_seconds:.0f}s)"
@@ -239,6 +240,7 @@ def cmd_plan(args: argparse.Namespace) -> int:
             use_llm=not args.no_llm,
             use_scenes=not args.no_scenes,
             on_status=lambda msg: print("  " + msg),
+            split_style=getattr(args, "split", None),
         )
     except PlanningError as exc:
         print(f"[ERROR] {exc}")
@@ -337,6 +339,7 @@ def cmd_process(args: argparse.Namespace) -> int:
         no_llm=args.no_llm,
         no_scenes=False,
         details=False,
+        split=None,
     )
     return cmd_plan(plan_args)
 
@@ -474,12 +477,48 @@ def cmd_publish_now(args: argparse.Namespace) -> int:
     except (ScheduleError, InstagramError) as exc:
         print(f"[ERROR] {exc}")
         return 1
+    from autoreel.automation.telegram import Notifier
+
+    notify = Notifier.from_settings()
     print("Publishing now (Instagram needs 1-5 minutes to process the video)...")
+    notify.send("Publishing now (started from the computer)...")
     result = publish_post(args.post_id, client, account.user_id)
+    if result.status == "published":
+        extra = f"\nStory: {result.story}" if result.story else ""
+        extra += f"\nComment: {result.comment}" if result.comment else ""
+        notify.send(f"Posted: {result.title}\n{result.permalink or ''}{extra}")
+    else:
+        notify.send(f"Could not post: {result.title}\n{result.message[:300]}")
     print(f"[{result.status.upper()}] {result.title} {result.permalink or result.message}")
     if result.story:
         print(f"Story: {result.story}")
     return 0 if result.status == "published" else 1
+
+
+def cmd_delete_video(args: argparse.Namespace) -> int:
+    from autoreel.media.deletion import DeleteError, delete_video
+
+    try:
+        result = delete_video(args.video_id, everything=args.everything)
+    except DeleteError as exc:
+        print(f"[ERROR] {exc}")
+        return 1
+    what = "Removed from the app" if result.removed_record else "Files deleted (stats kept)"
+    print(f"{what}. Freed {result.freed_bytes / 1024**2:.0f} MB. Reels on Instagram are untouched.")
+    return 0
+
+
+def cmd_repost(args: argparse.Namespace) -> int:
+    from autoreel.publish.publisher import repost
+
+    try:
+        repost(args.post_id)
+    except InstagramError as exc:
+        print(f"[ERROR] {exc}")
+        return 1
+    print("Back in the queue. It will be rendered again and posted at the next check.")
+    print("Run 'publish-now' with the same ID to post it right away.")
+    return 0
 
 
 def cmd_worker(args: argparse.Namespace) -> int:
@@ -597,6 +636,36 @@ def cmd_status(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_series(args: argparse.Namespace) -> int:
+    from autoreel.series.service import get_series, set_series
+
+    if args.name:
+        info = set_series(args.video_id, " ".join(args.name))
+        print(f"Series set: {info.name}  (#{info.hashtag}, color {info.color})")
+    else:
+        info = get_series(args.video_id)
+        print(
+            f"{info.name}  (#{info.hashtag}, color {info.color})" if info else "No series name yet."
+        )
+    return 0
+
+
+def cmd_render_upcoming(args: argparse.Namespace) -> int:
+    from autoreel.publish.maintenance import render_upcoming
+
+    done = render_upcoming()
+    print(f"Rendered {len(done)} part(s): {', '.join(done)}" if done else "Nothing to render.")
+    return 0
+
+
+def cmd_cleanup(args: argparse.Namespace) -> int:
+    from autoreel.publish.maintenance import cleanup_posted
+
+    result = cleanup_posted()
+    print(f"Deleted files of {result.posts} posted clip(s), {result.freed_bytes / 1024**2:.0f} MB.")
+    return 0
+
+
 def cmd_cover(args: argparse.Namespace) -> int:
     from autoreel.render.cover import make_cover
 
@@ -660,6 +729,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-llm", action="store_true", help="skip AI titles (faster)")
     p.add_argument("--no-scenes", action="store_true", help="skip visual scene detection")
     p.add_argument("--details", action="store_true", help="show score explanations")
+    p.add_argument(
+        "--split",
+        choices=["suspense", "topic"],
+        help="story parts: end on cliffhangers (suspense) or at calm topic breaks",
+    )
     p.set_defaults(func=cmd_plan)
 
     p = sub.add_parser("clips", help="show the latest clip plan")
@@ -738,6 +812,15 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("post_id")
     p.set_defaults(func=cmd_publish_now)
 
+    p = sub.add_parser("delete-video", help="delete a video's files (or everything)")
+    p.add_argument("video_id")
+    p.add_argument("--everything", action="store_true", help="also remove it from the app")
+    p.set_defaults(func=cmd_delete_video)
+
+    p = sub.add_parser("repost", help="post again a Reel you deleted on Instagram")
+    p.add_argument("post_id")
+    p.set_defaults(func=cmd_repost)
+
     p = sub.add_parser("worker", help="keep running and post on schedule")
     p.add_argument("--interval", type=float, default=60, help="seconds between checks")
     p.add_argument("--once", action="store_true", help="check one time and exit")
@@ -750,6 +833,17 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("analytics", help="show performance and suggestions")
     p.set_defaults(func=cmd_analytics)
+
+    p = sub.add_parser("series", help="show or set the series name of a video")
+    p.add_argument("video_id")
+    p.add_argument("name", nargs="*", help="e.g. Sand Falling (leave empty to show it)")
+    p.set_defaults(func=cmd_series)
+
+    p = sub.add_parser("render-upcoming", help="render parts that will be posted soon")
+    p.set_defaults(func=cmd_render_upcoming)
+
+    p = sub.add_parser("cleanup", help="delete files of clips posted a few days ago")
+    p.set_defaults(func=cmd_cleanup)
 
     p = sub.add_parser("cover", help="make (or refresh) the cover image of a clip")
     p.add_argument("clip_id")

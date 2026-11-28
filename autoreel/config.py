@@ -26,10 +26,11 @@ class Settings(BaseSettings):
     llm_timeout_seconds: float = 240.0
 
     # Clip duration rules in seconds (Mode A/B/C all respect these)
-    clip_min_seconds: float = 30.0
-    clip_preferred_seconds: float = 60.0
-    clip_max_seconds: float = 90.0
+    clip_min_seconds: float = 90.0  # 1.5 minutes
+    clip_preferred_seconds: float = 120.0  # 2 minutes
+    clip_max_seconds: float = 180.0  # 3 minutes
     clip_hard_max_seconds: float = 180.0  # platform limit, never exceeded by planning
+    split_style: str = "suspense"  # "suspense" (cliffhanger endings) or "topic" (calm breaks)
 
     # Rendering (vertical video output)
     render_width: int = 1080
@@ -54,8 +55,14 @@ class Settings(BaseSettings):
     # Older apps with Instagram login use graph.instagram.com.
     instagram_api_host: str = "graph.facebook.com"
     instagram_account_id: str = ""  # Instagram account ID (from Meta Business settings)
-    publish_times: str = "10:00,18:00"  # daily posting times on this computer's clock
-    publish_max_per_day: int = 2
+    publish_times: str = "10:00,13:00,18:00,21:00"  # daily posting times (this computer's clock)
+    publish_max_per_day: int = 4
+    publish_per_series_per_day: int = 2  # each series gets this many posts a day
+    publish_next_part_comment: bool = True  # comment "Part N is out" on the previous part
+    cleanup_after_days: float = 3.0  # delete posted clip files after this many days (-1 = never)
+    cleanup_source_after_days: float = 3.0  # delete the full video this long after its last part
+    learn_from_analytics: bool = True  # use your best posts to write better captions
+    render_ahead_hours: float = 48.0  # render scheduled parts this long before posting
     publish_share_to_feed: bool = True
     publish_also_story: bool = True  # also post every Reel's video as a Story
     cloudflared_path: str = "cloudflared"
@@ -65,7 +72,7 @@ class Settings(BaseSettings):
 
     # Autopilot (runs by itself in the background)
     autopilot_mode: str = "review"  # "review": stop for your approval | "full": approve + post
-    autopilot_clip_mode: str = "hybrid"  # mode for videos dropped in the inbox
+    autopilot_clip_mode: str = "sequential"  # mode for videos dropped in the inbox
     autopilot_max_clips_per_video: int = 5  # full mode: best N clips are approved
     autopilot_min_score: float = 45.0  # full mode: clips below this score wait for you
     weekly_report_day: str = "sunday"

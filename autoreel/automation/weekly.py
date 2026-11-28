@@ -101,6 +101,20 @@ def build_weekly_text(now: datetime | None = None, settings: Settings | None = N
             lines.append(f"Note: {note}")
     lines.append("")
 
+    from autoreel.analytics.learning import MIN_POSTS, learn
+
+    lessons = learn()
+    if lessons.ready:
+        lines.append(f"What AutoReel learned (from {lessons.based_on} Reels):")
+        lines += [f"- {insight}" for insight in lessons.insights] or ["- No clear patterns yet."]
+        lines.append("- Your top captions are now used as examples for new captions.")
+    else:
+        lines.append(
+            f"Learning: {lessons.based_on}/{MIN_POSTS} Reels with numbers so far; "
+            "caption learning starts after that."
+        )
+    lines.append("")
+
     free_gb = shutil.disk_usage(settings.data_dir).free / 1024**3
     lines.append(
         f"Free disk space: {free_gb:.0f} GB"

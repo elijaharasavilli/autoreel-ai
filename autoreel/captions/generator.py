@@ -169,25 +169,40 @@ GENRE_WORDS = {
 CLICKBAIT = ("you won't believe", "you wont believe", "gone wrong", "shocking truth", "must watch")
 
 SYSTEM_PROMPT = (
-    "You write Instagram captions for short video clips. Use ONLY facts stated in the "
-    "transcript. Do not invent names, numbers, places or events. No clickbait. "
-    "Write in the same language as the transcript. Reply with JSON only."
+    "You are an expert Instagram Reels copywriter for a storytelling channel. "
+    "Write captions that make people stop scrolling, watch to the end and comment. "
+    "Use ONLY events and details from the transcript: never invent names, numbers, places "
+    "or events, and never spoil the ending of the clip. Write in the language of the "
+    "transcript. Reply with JSON only."
 )
+
 SCHEMA = {
     "type": "object",
     "properties": {
+        "hook_line": {"type": "string"},
+        "question": {"type": "string"},
         "caption": {"type": "string"},
         "description": {"type": "string"},
         "category": {"type": "string", "enum": CATEGORIES},
         "hashtags": {"type": "array", "items": {"type": "string"}},
         "thumbnail_text": {"type": "string"},
     },
-    "required": ["caption", "description", "category", "hashtags", "thumbnail_text"],
+    "required": [
+        "hook_line",
+        "caption",
+        "question",
+        "description",
+        "category",
+        "hashtags",
+        "thumbnail_text",
+    ],
 }
 
 
 class LLMCaption(BaseModel):
     caption: str
+    hook_line: str = ""
+    question: str = ""
     description: str = ""
     category: str = "Other"
     hashtags: list[str] = []
@@ -204,6 +219,11 @@ class ClipText:
     topic: str
     summary: str
     episode_label: str = ""
+    series_name: str = ""
+    series_hashtag: str = ""
+    part_number: int | None = None
+    previous_summary: str = ""
+    guidance: str = ""  # lessons learned from your own analytics
 
 
 @dataclass
@@ -334,12 +354,21 @@ def _keyword_category(clip: ClipText) -> str:
     return "Other"
 
 
+def _with_series_tag(tags: list[str], clip: ClipText, limit: int) -> list[str]:
+    """The series hashtag always comes first, so one tap shows every part."""
+    if not clip.series_hashtag:
+        return tags
+    others = [t for t in tags if t.lower() != clip.series_hashtag.lower()]
+    return [clip.series_hashtag, *others][: max(limit, 1)]
+
+
 def fallback_draft(clip: ClipText, cta: str, limit: int) -> PostDraft:
     caption = _squash(
         f"{clip.hook} {clip.summary}" if clip.summary not in clip.hook else clip.hook, 300
     )
     category = _keyword_category(clip)
     tags, _ = clean_hashtags([], clip, category, limit)
+    tags = _with_series_tag(tags, clip, limit)
     return PostDraft(
         caption=caption,
         hashtags=tags,
@@ -354,15 +383,25 @@ def fallback_draft(clip: ClipText, cta: str, limit: int) -> PostDraft:
 
 
 def build_prompt(clip: ClipText) -> str:
+    context = ""
+    if clip.series_name and clip.part_number:
+        context = f"This is Part {clip.part_number} of the story series '{clip.series_name}'.\n"
+        if clip.previous_summary:
+            context += f"What happened in the previous part: {clip.previous_summary}\n"
+    learned = f"\n{clip.guidance}\n\n" if clip.guidance else ""
     return (
-        f"Clip title: {clip.title}\nTopic: {clip.topic}\n\n"
+        f"{context}{learned}Clip title: {clip.title}\nTopic: {clip.topic}\n\n"
         f"Clip transcript:\n{clip.transcript[:4000]}\n\n"
-        "Return JSON with:\n"
-        "- caption: 1 to 3 short sentences that make people want to watch, true to the transcript, "
-        "no hashtags\n"
-        "- description: one plain sentence describing the clip\n"
+        "Write an Instagram caption that maximizes watch time and comments. Return JSON with:\n"
+        "- hook_line: the first line people see (max 90 characters). Create curiosity with a "
+        "real moment from the transcript. No hashtags, no all caps, no clickbait lies.\n"
+        "- caption: 1 or 2 short sentences that tease what happens, without the ending.\n"
+        "- question: one short question that invites viewers to comment "
+        "(about a choice, a guess or an opinion on the story).\n"
+        "- description: one plain sentence describing the clip.\n"
         f"- category: one of {', '.join(CATEGORIES)}\n"
-        "- hashtags: 5 to 10 hashtags about the clip's subject, without the # sign\n"
+        "- hashtags: 6 to 10 hashtags people would search for this story (genre, theme, "
+        "main subjects), without the # sign. No generic tags like fyp or viral.\n"
         "- thumbnail_text: 2 to 5 punchy words for the cover image"
     )
 
@@ -381,8 +420,14 @@ def generate_post(clip: ClipText, llm=None, cta: str = "", limit: int = 8) -> Po
         return result
 
     category = draft.category if draft.category in CATEGORIES else _keyword_category(clip)
-    caption = _squash(_HASHTAG_IN_TEXT.sub("", draft.caption), 600)
+    parts = [
+        _squash(_HASHTAG_IN_TEXT.sub("", draft.hook_line), 120),
+        _squash(_HASHTAG_IN_TEXT.sub("", draft.caption), 400),
+        _squash(_HASHTAG_IN_TEXT.sub("", draft.question), 150),
+    ]
+    caption = "\n\n".join(p for p in parts if p)
     tags, removed = clean_hashtags(draft.hashtags, clip, category, limit)
+    tags = _with_series_tag(tags, clip, limit)
     flags = review_flags(f"{caption} {draft.description}", clip)
     if removed:
         flags.append(f"removed_unrelated_hashtags: {', '.join(removed[:8])}")
@@ -405,7 +450,10 @@ def assemble_caption(
     """The exact text that will be posted, within Instagram's limits."""
     tags = [f"#{normalize_hashtag(t)}" for t in hashtags if normalize_hashtag(t)]
     tags = tags[:INSTAGRAM_HASHTAG_LIMIT]
-    top = f"{episode_label}: {caption}" if episode_label else caption
+    if episode_label and "\u2022" in episode_label:  # series: label on its own first line
+        top = f"{episode_label}\n{caption}"
+    else:
+        top = f"{episode_label}: {caption}" if episode_label else caption
     blocks = [top.strip()]
     if call_to_action.strip():
         blocks.append(call_to_action.strip())

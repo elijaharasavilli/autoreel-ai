@@ -10,6 +10,7 @@ from autoreel.database import session_scope
 from autoreel.llm.ollama import OllamaClient
 from autoreel.models import Clip, ClipPlan, ClipStatus, PostMetadata
 from autoreel.render.settings import part_label, settings_from_config
+from autoreel.series.service import get_series
 
 
 class CaptionError(Exception):
@@ -68,10 +69,21 @@ def generate_captions(
             client = None
 
     total_parts = sum(c.kind == "sequential" for c in clips) or 0
+    summaries: dict[int, str] = {}
     with session_scope() as session:
         if clips:
             plan_id = clips[0].plan_id
-            total_parts = session.query(Clip).filter_by(plan_id=plan_id, kind="sequential").count()
+            all_parts = session.query(Clip).filter_by(plan_id=plan_id, kind="sequential").all()
+            total_parts = len(all_parts)
+            summaries = {c.part_number: c.summary for c in all_parts if c.part_number}
+    series = get_series(video_id)
+    guidance = ""
+    if settings.learn_from_analytics and client is not None:
+        from autoreel.analytics.learning import caption_guidance
+
+        guidance = caption_guidance()
+        if guidance:
+            status("Using lessons from your best Reels")
 
     results = []
     for index, clip in enumerate(clips, 1):
@@ -84,6 +96,18 @@ def generate_captions(
             continue
 
         status(f"Writing caption {index}/{len(clips)}: {clip.title[:50]}")
+        in_series = series is not None and clip.kind == "sequential" and clip.part_number
+        if in_series:
+            label = f"{series.name} \u2022 Part {clip.part_number}"
+            is_last = clip.part_number >= total_parts
+            cta = (
+                "The end! Follow for the next story \U0001f514"
+                if is_last
+                else f"Follow for Part {clip.part_number + 1} \U0001f514"
+            )
+        else:
+            label = _episode_label(clip, total_parts, settings)
+            cta = settings.caption_call_to_action
         draft = generate_post(
             ClipText(
                 transcript=clip.transcript_text,
@@ -91,10 +115,17 @@ def generate_captions(
                 hook=clip.hook,
                 topic=clip.topic,
                 summary=clip.summary,
-                episode_label=_episode_label(clip, total_parts, settings),
+                episode_label=label,
+                series_name=series.name if in_series else "",
+                series_hashtag=series.hashtag if in_series else "",
+                part_number=clip.part_number if in_series else None,
+                previous_summary=summaries.get((clip.part_number or 0) - 1, "")
+                if in_series
+                else "",
+                guidance=guidance,
             ),
             llm=client,
-            cta=settings.caption_call_to_action,
+            cta=cta,
             limit=settings.caption_max_hashtags,
         )
         with session_scope() as session:

@@ -24,6 +24,7 @@ from autoreel.automation.weekly import build_weekly_text, save_weekly_report
 from autoreel.config import Settings, get_settings
 from autoreel.publish.account import get_client, load_account
 from autoreel.publish.instagram import InstagramError
+from autoreel.publish.maintenance import cleanup_posted, render_upcoming
 from autoreel.publish.publisher import run_due
 from autoreel.publish.scheduler import as_local, list_queue
 
@@ -32,6 +33,7 @@ log = logging.getLogger(__name__)
 DAYS = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
 PUBLISH_EVERY = 60  # seconds
 INBOX_EVERY = 60
+RENDER_AHEAD_EVERY = 600
 
 HELP = (
     "AutoReel commands:\n"
@@ -122,6 +124,7 @@ class Autopilot:
         self.stop_event = threading.Event()
         self.last_publish = 0.0
         self.last_inbox = 0.0
+        self.last_render = 0.0
 
     # --------------------------------------------------------------- light jobs
     def publish_due(self) -> None:
@@ -132,9 +135,15 @@ class Autopilot:
         except InstagramError as exc:
             self.print(f"[WAIT] {exc}")
             return
-        for r in run_due(client, account.user_id):
+
+        def starting(title: str) -> None:
+            self.notify.send(f"Publishing now: {title} (takes 1-5 minutes)")
+
+        for r in run_due(client, account.user_id, on_start=starting):
             if r.status == "published":
                 story = f"\nStory: {r.story}" if r.story else ""
+                if r.comment:
+                    story += f"\nComment: {r.comment}"
                 self.print(f"[POSTED] {r.title} {r.permalink or ''}{story}")
                 self.notify.send(f"Posted: {r.title}\n{r.permalink or ''}{story}")
             elif r.status == "failed":
@@ -203,7 +212,35 @@ class Autopilot:
                     status = "Done" if result.ok else "Problem"
                     self.print(f"[INBOX] {status}: {path.name}: {result.message}")
                     self.notify.send(f"{status}: {path.name}\n{result.message}")
+                self.housekeeping()
             self.stop_event.wait(INBOX_EVERY)
+
+    def housekeeping(self) -> None:
+        """Render parts due soon (every 10 min) and delete old posted clips (once a day)."""
+        if time.monotonic() - self.last_render >= RENDER_AHEAD_EVERY:
+            self.last_render = time.monotonic()
+            try:
+                rendered = render_upcoming(self.settings)
+                if rendered:
+                    self.print(f"[RENDER] ready ahead of time: {', '.join(rendered)}")
+            except Exception as exc:
+                log.exception("Render-ahead failed")
+                self.print(f"[RENDER] problem: {exc}")
+        today = datetime.now().astimezone().date().isoformat()
+        if load_state(self.settings).get("last_cleanup") != today:
+            update_state(self.settings, last_cleanup=today)
+            result = cleanup_posted(self.settings)
+            if result.posts:
+                mb = result.freed_bytes / 1024**2
+                self.print(f"[CLEANUP] deleted files of {result.posts} posted clip(s), {mb:.0f} MB")
+            from autoreel.media.deletion import cleanup_finished_videos
+
+            for video_id, freed in cleanup_finished_videos(self.settings):
+                mb = freed / 1024**2
+                self.print(
+                    f"[CLEANUP] all parts posted: deleted full video {video_id} ({mb:.0f} MB)"
+                )
+                self.notify.send(f"Series finished: deleted its full video to free {mb:.0f} MB.")
 
     def run(self) -> None:
         self.print("Autopilot started.")

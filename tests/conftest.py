@@ -29,6 +29,17 @@ def make_test_video(
     return path
 
 
+@pytest.fixture(autouse=True)
+def ignore_real_env_file(monkeypatch):
+    """Tests never read your real .env (tokens, posting times, ...)."""
+    from autoreel.config import Settings
+
+    monkeypatch.setitem(Settings.model_config, "env_file", None)
+    get_settings.cache_clear()
+    yield
+    get_settings.cache_clear()
+
+
 @pytest.fixture
 def app_env(tmp_path, monkeypatch):
     """Point the app at a temporary data folder and a fresh database."""

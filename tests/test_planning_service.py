@@ -85,3 +85,24 @@ def test_plan_without_transcript_fails_clearly(app_env):
         vid = video.id
     with pytest.raises(PlanningError, match="No transcript"):
         run(vid, ProcessingMode.HYBRID)
+
+
+def test_suspense_plan_explains_cliffhanger(video_id):
+    result = plan_clips(
+        video_id,
+        ProcessingMode.SEQUENTIAL,
+        rules=RULES,
+        use_scenes=False,
+        use_llm=False,
+        embedder=TfidfEmbedder(),
+        split_style="suspense",
+    )
+    parts = [c for c in result.clips if c.kind == "sequential"]
+    assert len(parts) >= 2
+    assert any(line.startswith("Ends with suspense") for line in parts[0].explanation)
+    _, saved = latest_plan_clips(video_id)
+    from autoreel.database import session_scope
+    from autoreel.models import ClipPlan
+
+    with session_scope() as session:
+        assert session.query(ClipPlan).first().rules["split_style"] == "suspense"

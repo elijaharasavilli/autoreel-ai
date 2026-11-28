@@ -12,10 +12,11 @@ from autoreel.config import Settings, get_settings
 from autoreel.database import session_scope
 from autoreel.media.probe import probe_video
 from autoreel.media.tools import MediaError, find_tool, run_tool, short_error
-from autoreel.models import PostStatus, ScheduledPost, StoryPost
+from autoreel.models import Clip, PostStatus, ScheduledPost, SeriesComment, StoryPost
 from autoreel.publish.instagram import InstagramError
 from autoreel.publish.tunnel import public_urls_for
 from autoreel.render.cover import make_cover
+from autoreel.series.service import get_series
 
 log = logging.getLogger(__name__)
 
@@ -37,6 +38,7 @@ class PublishResult:
     message: str = ""
     permalink: str | None = None
     story: str | None = None  # "posted", or why the Story was not posted
+    comment: str | None = None  # "Part N is out" comment on the previous part
 
 
 def prepare_story_video(path: Path) -> Path:
@@ -68,6 +70,136 @@ def prepare_story_video(path: Path) -> Path:
         story.unlink(missing_ok=True)
         raise MediaError(f"Could not make the Story version: {short_error(result.stderr)}")
     return story
+
+
+def post_video_ready(path: Path) -> bool:
+    return bool(str(path)) and str(path) not in (".", "") and path.exists() and path.is_file()
+
+
+def clip_render_outdated(clip_id: str, path: Path) -> bool:
+    """True if the file on disk was made with older settings (e.g. subtitles now off)."""
+    from autoreel.models import Render
+
+    with session_scope() as session:
+        latest = (
+            session.query(Render)
+            .filter_by(clip_id=clip_id, status="done")
+            .order_by(Render.created_at.desc())
+            .first()
+        )
+        if latest is None or Path(latest.output_path) != path:
+            return False
+        settings = latest.settings or {}
+        video_id = latest.video_id
+    from autoreel.media.video_options import video_has_own_subtitles
+
+    return video_has_own_subtitles(video_id, detect_if_unknown=False) and settings.get(
+        "theme"
+    ) not in (None, "none")
+
+
+def repost(post_id: str) -> None:
+    """Put a published post back in the queue (e.g. you deleted it on Instagram)."""
+    with session_scope() as session:
+        post = session.get(ScheduledPost, post_id)
+        if post is None:
+            raise InstagramError(f"No post {post_id}")
+        post.status = PostStatus.SCHEDULED
+        post.scheduled_at = datetime.now(UTC)
+        post.media_id = None
+        post.permalink = None
+        post.published_at = None
+        post.container_id = None
+        post.attempts = 0
+        post.last_error = None
+        post.video_path = ""  # render again with the current settings
+
+
+def previous_part_post(clip_id: str) -> tuple[ScheduledPost | None, Clip | None]:
+    """The post of Part N-1 of the same series (if it was posted)."""
+    with session_scope() as session:
+        clip = session.get(Clip, clip_id)
+        if (
+            clip is None
+            or clip.kind != "sequential"
+            or not clip.part_number
+            or clip.part_number < 2
+        ):
+            return None, clip
+        previous_clip = (
+            session.query(Clip)
+            .filter_by(plan_id=clip.plan_id, kind="sequential", part_number=clip.part_number - 1)
+            .first()
+        )
+        if previous_clip is None:
+            return None, clip
+        post = (
+            session.query(ScheduledPost)
+            .filter_by(clip_id=previous_clip.id, status=PostStatus.PUBLISHED)
+            .first()
+        )
+        session.expunge_all()
+        return post, clip
+
+
+def waiting_for_part(post_id: str) -> str | None:
+    """Parts go out in order: Part 4 waits while an earlier part is not posted yet."""
+    with session_scope() as session:
+        post = session.get(ScheduledPost, post_id)
+        clip = session.get(Clip, post.clip_id) if post else None
+        if clip is None or clip.kind != "sequential" or not clip.part_number:
+            return None
+        earlier = (
+            session.query(Clip)
+            .filter(
+                Clip.plan_id == clip.plan_id,
+                Clip.kind == "sequential",
+                Clip.part_number < clip.part_number,
+            )
+            .all()
+        )
+        earlier_ids = {c.id: c.part_number for c in earlier}
+        blocking = (
+            session.query(ScheduledPost)
+            .filter(
+                ScheduledPost.clip_id.in_(earlier_ids),
+                ScheduledPost.status.in_(
+                    [PostStatus.SCHEDULED, PostStatus.PUBLISHING, PostStatus.FAILED]
+                ),
+            )
+            .all()
+        )
+        if not blocking:
+            return None
+        first = min(earlier_ids[b.clip_id] for b in blocking)
+        return f"Waiting for Part {first} to be posted first"
+
+
+def _comment_on_previous_part(client, post_id: str, clip_id: str) -> str | None:
+    """On Part N-1: 'Sand Falling • Part N is out now!'"""
+    previous, clip = previous_part_post(clip_id)
+    if previous is None or clip is None or not previous.media_id:
+        return None
+    series = get_series(clip.video_id)
+    from autoreel.publish.account import load_account
+
+    account = load_account()
+    name = f"{series.name} \u2022 " if series else ""
+    handle = f" @{account.username}" if account and account.username else ""
+    tag = f" #{series.hashtag}" if series else ""
+    message = (
+        f"{name}Part {clip.part_number} is out now! \U0001f449 Watch it on our profile{handle}{tag}"
+    )
+    try:
+        client.comment(previous.media_id, message)
+        status, error, note = "posted", None, f"comment on Part {clip.part_number - 1}: posted"
+    except InstagramError as exc:
+        status, error, note = "failed", str(exc)[:500], f"comment not posted ({exc})"
+    with session_scope() as session:
+        session.add(
+            SeriesComment(post_id=post_id, on_post_id=previous.id, status=status, error=error)
+        )
+    return note
 
 
 def _save_story(post_id: str, status: str, media_id: str | None = None, error: str | None = None):
@@ -128,8 +260,11 @@ def publish_post(
         clip_id, path, attempts = post.clip_id, Path(post.video_path), post.attempts - 1
 
     try:
-        if not path.exists():
-            raise InstagramError(f"Video file is missing: {path}")
+        if not post_video_ready(path) or clip_render_outdated(clip_id, path):
+            from autoreel.render.service import render_clip_now
+
+            path = render_clip_now(clip_id, settings)  # (re)render with the current settings
+            _update(post_id, video_path=str(path))
         meta = get_post(clip_id)
         if meta is None or not meta.caption.strip():
             raise InstagramError("This clip has no caption text. Write one before posting.")
@@ -193,7 +328,12 @@ def publish_post(
                 story_note = f"not posted ({exc})"
         if story_note and story_note != "posted":
             _save_story(post_id, "failed", error=story_note[:1000])
-        return PublishResult(post_id, title, "published", "Posted!", permalink, story_note)
+        comment_note = None
+        if settings.publish_next_part_comment:
+            comment_note = _comment_on_previous_part(client, post_id, clip_id)
+        return PublishResult(
+            post_id, title, "published", "Posted!", permalink, story_note, comment_note
+        )
     except Exception as exc:  # decide: try again later, or give up
         transient = getattr(exc, "transient", False) or not isinstance(exc, InstagramError)
         message = str(exc)[:1000]
@@ -241,11 +381,25 @@ def recover_stale(now: datetime | None = None) -> int:
 
 
 def run_due(
-    client, ig_id: str, url_provider: Callable = public_urls_for, **kwargs
+    client,
+    ig_id: str,
+    url_provider: Callable = public_urls_for,
+    on_start: Callable[[str], None] | None = None,
+    **kwargs,
 ) -> list[PublishResult]:
     """Publish every post whose time has come, one at a time."""
     recover_stale()
-    return [publish_post(pid, client, ig_id, url_provider, **kwargs) for pid in due_posts()]
+    results = []
+    for pid in due_posts():
+        reason = waiting_for_part(pid)
+        if reason:  # keep it in the queue; it goes out right after the earlier part
+            _update(pid, last_error=reason)
+            continue
+        if on_start:
+            with session_scope() as session:
+                on_start(session.get(ScheduledPost, pid).title)
+        results.append(publish_post(pid, client, ig_id, url_provider, **kwargs))
+    return results
 
 
 def dry_run_report(now: datetime | None = None) -> list[PublishResult]:

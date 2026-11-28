@@ -291,3 +291,55 @@ class StoryPost(Base):
     media_id: Mapped[str | None] = mapped_column(String(64))
     error: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utcnow)
+
+
+class Series(Base):
+    """A story series made from one full-length video (e.g. "Sand Falling")."""
+
+    __tablename__ = "series"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
+    video_id: Mapped[str] = mapped_column(ForeignKey("videos.id", ondelete="CASCADE"), unique=True)
+    name: Mapped[str] = mapped_column(String(80))
+    hashtag: Mapped[str] = mapped_column(String(80))
+    color: Mapped[str] = mapped_column(String(7))  # e.g. "#FF7A00", used on covers
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utcnow)
+
+
+class SeriesComment(Base):
+    """'Part N is out' comment placed on Part N-1."""
+
+    __tablename__ = "series_comments"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
+    post_id: Mapped[str] = mapped_column(ForeignKey("scheduled_posts.id", ondelete="CASCADE"))
+    on_post_id: Mapped[str] = mapped_column(String(32))
+    status: Mapped[str] = mapped_column(String(16))  # "posted" or "failed"
+    error: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utcnow)
+
+
+class FileCleanup(Base):
+    """Remembers which posted clips had their files deleted to free space."""
+
+    __tablename__ = "file_cleanups"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
+    post_id: Mapped[str] = mapped_column(ForeignKey("scheduled_posts.id", ondelete="CASCADE"))
+    freed_bytes: Mapped[int] = mapped_column(default=0)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utcnow)
+
+
+class VideoOptions(Base):
+    """Per-video choices, e.g. whether the source already has subtitles burned in."""
+
+    __tablename__ = "video_options"
+
+    video_id: Mapped[str] = mapped_column(
+        ForeignKey("videos.id", ondelete="CASCADE"), primary_key=True
+    )
+    has_own_subtitles: Mapped[bool | None]  # your choice; None = use detection
+    detected_subtitles: Mapped[bool | None]  # what the detector found
+    detection_confidence: Mapped[float] = mapped_column(Float, default=0.0)
+    source_deleted: Mapped[bool] = mapped_column(default=False)
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utcnow, onupdate=utcnow)

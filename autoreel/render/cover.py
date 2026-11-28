@@ -16,6 +16,7 @@ from autoreel.media.tools import MediaError, find_tool, run_tool, short_error
 from autoreel.models import Clip, PostMetadata, Render, Video
 from autoreel.render.ffmpeg_render import video_filters
 from autoreel.render.settings import RenderSettings, part_label, settings_from_config
+from autoreel.series.service import get_series
 
 FONT_CANDIDATES = [
     "arialbd.ttf",
@@ -86,49 +87,85 @@ def extract_frame(source: Path, at_seconds: float, rs: RenderSettings, output: P
         raise MediaError(f"Could not take a frame for the cover: {short_error(result.stderr)}")
 
 
-def draw_cover(image: Image.Image, text: str, label: str = "") -> Image.Image:
-    """Dark gradient at the top, a small PART badge and big white text with an outline."""
+def _hex_to_rgb(color: str) -> tuple[int, int, int]:
+    color = color.lstrip("#")
+    try:
+        return tuple(int(color[i : i + 2], 16) for i in (0, 2, 4))  # type: ignore[return-value]
+    except ValueError:
+        return (124, 58, 237)
+
+
+def draw_cover(
+    image: Image.Image, text: str, label: str = "", color: str = "#7C3AED"
+) -> Image.Image:
+    """A frame from the clip with a bright, centred title block.
+
+    The block sits in the middle of the picture because Instagram's profile grid
+    only shows the centre (3:4) of a vertical cover. `label` is the badge, e.g. "PART 3".
+    """
     image = image.convert("RGB")
     width, height = image.size
+    rgb = _hex_to_rgb(color)
+
     overlay = Image.new("RGBA", image.size, (0, 0, 0, 0))
     shade = ImageDraw.Draw(overlay)
-    fade_end = int(height * 0.50)
-    for y in range(fade_end):
-        alpha = int(210 * (1 - y / fade_end))
-        shade.line([(0, y), (width, y)], fill=(0, 0, 0, alpha))
-    image = Image.alpha_composite(image.convert("RGBA"), overlay).convert("RGB")
+    # soft dark band in the middle so white text is always readable
+    top, bottom = int(height * 0.30), int(height * 0.70)
+    for y in range(top, bottom):
+        middle = (top + bottom) / 2
+        strength = 1 - abs(y - middle) / ((bottom - top) / 2)
+        shade.line([(0, y), (width, y)], fill=(0, 0, 0, int(150 * strength)))
+    # colored bars at the very top and bottom (series color)
+    bar = int(height * 0.025)
+    shade.rectangle([0, 0, width, bar], fill=(*rgb, 255))
+    shade.rectangle([0, height - bar, width, height], fill=(*rgb, 255))
+    image = Image.alpha_composite(image.convert("RGBA"), overlay)
 
     draw = ImageDraw.Draw(image)
     margin = int(width * 0.08)
-    y = int(height * 0.12)
-
-    if label:
-        badge_font = load_font(int(height * 0.028))
-        pad = int(height * 0.012)
-        text_w = draw.textlength(label.upper(), font=badge_font)
-        box = (margin, y, margin + text_w + 2 * pad, y + badge_font.size + 2 * pad)
-        draw.rounded_rectangle(box, radius=pad, fill=(124, 58, 237))  # brand purple
-        draw.text((margin + pad, y + pad * 0.8), label.upper(), font=badge_font, fill="white")
-        y = box[3] + int(height * 0.02)
-
-    size = int(height * 0.062)
+    size = int(height * 0.066)
     font = load_font(size)
     lines = wrap_text(draw, text.upper(), font, width - 2 * margin)
-    while len(lines) > 4 and size > int(height * 0.035):  # shrink long titles
+    while len(lines) > 3 and size > int(height * 0.035):  # shrink long names
         size = int(size * 0.88)
         font = load_font(size)
         lines = wrap_text(draw, text.upper(), font, width - 2 * margin)
-    for line in lines[:4]:
+    lines = lines[:3]
+    line_h = int(size * 1.15)
+
+    badge_font = load_font(int(height * 0.040))
+    pad = int(height * 0.014)
+    badge_h = badge_font.size + 2 * pad if label else 0
+    block_h = badge_h + (int(height * 0.02) if label else 0) + line_h * len(lines)
+    y = int(height * 0.50 - block_h / 2)
+
+    if label:
+        text_w = draw.textlength(label.upper(), font=badge_font)
+        x0 = (width - text_w) / 2 - pad * 1.6
+        box = (x0, y, x0 + text_w + pad * 3.2, y + badge_h)
+        draw.rounded_rectangle(box, radius=badge_h // 2, fill=(*rgb, 255))
         draw.text(
-            (margin, y),
+            (width / 2, y + badge_h / 2),
+            label.upper(),
+            font=badge_font,
+            fill="white",
+            anchor="mm",
+            stroke_width=2,
+            stroke_fill=(0, 0, 0),
+        )
+        y += badge_h + int(height * 0.02)
+    for line in lines:
+        draw.text(
+            (width / 2, y),
             line,
             font=font,
             fill="white",
-            stroke_width=max(3, size // 14),
-            stroke_fill="black",
+            anchor="ma",
+            stroke_width=max(3, size // 12),
+            stroke_fill=(0, 0, 0),
         )
-        y += int(size * 1.15)
-    return image
+        y += line_h
+    return image.convert("RGB")
 
 
 def cover_text_for(clip: Clip, post: PostMetadata | None) -> str:
@@ -161,6 +198,7 @@ def make_cover(
         parts = session.query(Clip).filter_by(plan_id=clip.plan_id, kind="sequential").count()
         source = Path(video.stored_path)
         start, duration, part_number = clip.start, clip.duration, clip.part_number
+        video_id = clip.video_id
         text = cover_text_for(clip, post)
         if rs is None:  # use the same look as the rendered clip
             saved = render.settings if render and render.settings else None
@@ -175,10 +213,14 @@ def make_cover(
     frame = output.with_name(output.stem + ".frame.jpg")
     at = start + min(max(duration * 0.25, 1.0), max(duration - 0.5, 0.0))
     extract_frame(source, at, rs, frame)
+    series = get_series(video_id)
     try:
         with Image.open(frame) as img:
-            label = part_label(part_number, parts, rs)
-            draw_cover(img, text, label).save(output, "JPEG", quality=90)
+            if series and part_number:  # "SAND FALLING" with a "PART 3" badge
+                cover = draw_cover(img, series.name, f"Part {part_number}", series.color)
+            else:
+                cover = draw_cover(img, text, part_label(part_number, parts, rs))
+            cover.save(output, "JPEG", quality=90)
     finally:
         frame.unlink(missing_ok=True)
     return output

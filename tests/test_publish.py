@@ -166,7 +166,7 @@ def test_overlapping_footage_is_not_posted_twice(ready_video):
 
 
 def test_nothing_ready_gives_clear_error(app_env):
-    with pytest.raises(ScheduleError, match="approved \\+ rendered \\+ caption"):
+    with pytest.raises(ScheduleError, match="approved \\+ caption"):
         schedule_clips("missing-video")
 
 

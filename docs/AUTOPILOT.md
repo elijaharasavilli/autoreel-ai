@@ -29,6 +29,13 @@ powershell -ExecutionPolicy Bypass -File scripts\install_autostart.ps1
 If it says "Access is denied", open PowerShell as Administrator and run it again.
 To undo: `powershell -ExecutionPolicy Bypass -File scripts\uninstall_autostart.ps1`
 
+## Series
+Name the video file after the story, e.g. `Sand Falling.mp4`, and drop it in `data\inbox`.
+Every part becomes "Sand Falling • Part N" (cover, video, caption) with `#SandFalling`.
+Two series take turns: 10:00 A, 13:00 B, 18:00 A, 21:00 B. Parts always go out in order,
+Part N-1 gets a comment "Part N is out now!", parts are rendered 48 h before posting and
+their files are deleted 3 days after posting (the full video is kept).
+
 ## 3. Choose how automatic it is (`.env`)
 - `AUTOREEL_PUBLISH_ALSO_STORY=true` - also post every Reel as a Story (set `false` to stop).
 - `AUTOREEL_AUTOPILOT_MODE=review` - waits for you to approve clips (safer, default).

@@ -24,6 +24,11 @@ def find_tool(name: str) -> str:
     return path
 
 
+# On Windows, programs started from a background app (no console) would each open
+# their own black console window. This flag keeps FFmpeg & co. invisible.
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+
 def run_tool(args: list[str], timeout: float | None = None) -> subprocess.CompletedProcess[str]:
     """Run a command and capture its output as text (never crashes on odd characters)."""
     return subprocess.run(
@@ -33,6 +38,7 @@ def run_tool(args: list[str], timeout: float | None = None) -> subprocess.Comple
         encoding="utf-8",
         errors="replace",
         timeout=timeout,
+        creationflags=NO_WINDOW,
     )
 
 

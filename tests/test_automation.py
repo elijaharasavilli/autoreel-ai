@@ -10,7 +10,7 @@ from autoreel.automation.state import is_paused, load_state, update_state
 from autoreel.automation.telegram import Notifier
 from autoreel.automation.weekly import build_weekly_text, latest_weekly_report, save_weekly_report
 from autoreel.database import session_scope
-from autoreel.models import Clip, ClipStatus, PostStatus, ScheduledPost
+from autoreel.models import Clip, ClipStatus, ScheduledPost
 from autoreel.planning.embeddings import TfidfEmbedder
 from autoreel.planning.schema import DurationRules
 from autoreel.planning.service import plan_clips
@@ -141,21 +141,25 @@ def test_review_mode_stops_for_approval(app_env, tmp_path):
 
 
 @needs_ffmpeg
-def test_full_mode_approves_renders_and_schedules(app_env, monkeypatch):
+def test_full_mode_schedules_every_part_of_the_series(app_env, monkeypatch):
     from autoreel.config import get_settings
+    from autoreel.series.service import get_series
 
     monkeypatch.setenv("AUTOREEL_AUTOPILOT_MODE", "full")
-    monkeypatch.setenv("AUTOREEL_AUTOPILOT_MIN_SCORE", "0")
-    monkeypatch.setenv("AUTOREEL_AUTOPILOT_MAX_CLIPS_PER_VIDEO", "2")
     get_settings.cache_clear()
     settings = get_settings()
-    source = make_test_video(settings.inbox_dir / "talk.mp4", seconds=26)
+    source = make_test_video(settings.inbox_dir / "Sand Falling.mp4", seconds=26)
     result = process_video_file(source, settings, steps=_steps(settings))
     assert result.ok, result.message
-    assert 1 <= result.clips_approved <= 2
-    assert result.posts_scheduled == result.clips_approved
+    assert get_series(result.video_id).name == "Sand Falling"
     with session_scope() as session:
-        assert session.query(ScheduledPost).filter_by(status=PostStatus.SCHEDULED).count() >= 1
+        parts = session.query(Clip).filter_by(kind="sequential").count()
+        posts = session.query(ScheduledPost).order_by(ScheduledPost.scheduled_at).all()
+        titles = [p.title for p in posts]
+        paths = {p.video_path for p in posts}
+    assert result.clips_approved == parts == result.posts_scheduled
+    assert titles[0] == "Sand Falling \u2022 Part 1"
+    assert paths == {""}  # rendered later, shortly before posting
     get_settings.cache_clear()
 
 

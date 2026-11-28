@@ -9,7 +9,8 @@ from pathlib import Path
 from autoreel.captions.service import get_post
 from autoreel.config import Settings, get_settings
 from autoreel.database import session_scope
-from autoreel.models import Clip, ClipPlan, ClipStatus, PostStatus, Render, ScheduledPost
+from autoreel.models import Clip, ClipPlan, ClipStatus, PostStatus, Render, ScheduledPost, Series
+from autoreel.series.service import series_label
 
 ACTIVE = (PostStatus.SCHEDULED, PostStatus.PUBLISHING, PostStatus.PUBLISHED)
 
@@ -53,26 +54,74 @@ def parse_times(text: str) -> list[time]:
 
 
 def free_slots(
-    start: datetime, times: list[time], max_per_day: int, taken: list[datetime]
+    start: datetime,
+    times: list[time],
+    max_per_day: int,
+    taken: list[datetime],
+    own_taken: list[datetime] | None = None,
+    own_max_per_day: int | None = None,
 ) -> Iterator[datetime]:
-    """Next posting times after `start`, at most max_per_day per day, skipping taken ones."""
+    """Next posting times after `start`.
+
+    max_per_day limits all posts per day; own_max_per_day limits this series per day.
+    """
     tz = start.tzinfo
     per_day = Counter(t.astimezone(tz).date() for t in taken)
+    own_per_day = Counter(t.astimezone(tz).date() for t in (own_taken or []))
+    own_max = own_max_per_day if own_max_per_day is not None else max_per_day
     taken_set = {t.astimezone(tz).replace(second=0, microsecond=0) for t in taken}
     day: date = start.date()
     while True:
         for slot_time in times:
             slot = datetime.combine(day, slot_time, tzinfo=tz)
-            if slot <= start or slot in taken_set or per_day[day] >= max_per_day:
+            if (
+                slot <= start
+                or slot in taken_set
+                or per_day[day] >= max_per_day
+                or own_per_day[day] >= own_max
+            ):
                 continue
             per_day[day] += 1
+            own_per_day[day] += 1
             taken_set.add(slot)
             yield slot
         day += timedelta(days=1)
 
 
-def ready_clips(video_id: str) -> list[tuple[Clip, Render]]:
-    """Approved clips of the latest plan that have a finished video and a caption."""
+def series_times(video_id: str, settings: Settings) -> tuple[list[time], int]:
+    """Each series gets its own posting times so series take turns (A, B, A, B).
+
+    With times 10:00, 13:00, 18:00, 21:00 and 2 posts per series:
+    first series -> 10:00 and 18:00, second series -> 13:00 and 21:00.
+    """
+    times = parse_times(settings.publish_times)
+    with session_scope() as session:
+        if session.query(Series).filter_by(video_id=video_id).first() is None:
+            return times, settings.publish_max_per_day
+        busy = {
+            p.video_id
+            for p in session.query(ScheduledPost)
+            .filter(ScheduledPost.status.in_([PostStatus.SCHEDULED, PostStatus.PUBLISHING]))
+            .all()
+        }
+        active = sorted(
+            (
+                s
+                for s in session.query(Series).all()
+                if s.video_id in busy or s.video_id == video_id
+            ),
+            key=lambda s: as_utc(s.created_at),
+        )
+        lane = [s.video_id for s in active].index(video_id)
+    per_series = max(1, settings.publish_per_series_per_day)
+    lanes = max(len(active), max(1, len(times) // per_series))
+    lane_times = [t for i, t in enumerate(times) if i % lanes == lane % lanes]
+    return (lane_times or times), per_series
+
+
+def ready_clips(video_id: str) -> list[tuple[Clip, Render | None]]:
+    """Approved clips of the latest plan with a caption. Rendering may happen later:
+    parts are rendered shortly before they are posted, to save disk space."""
     with session_scope() as session:
         plan = (
             session.query(ClipPlan)
@@ -86,16 +135,18 @@ def ready_clips(video_id: str) -> list[tuple[Clip, Render]]:
         for clip in plan.clips:
             if clip.status != ClipStatus.APPROVED:
                 continue
+            post = get_post(clip.id)
+            if post is None or not post.caption.strip():
+                continue
             render = (
                 session.query(Render)
                 .filter_by(clip_id=clip.id, status="done")
                 .order_by(Render.created_at.desc())
                 .first()
             )
-            post = get_post(clip.id)
-            has_caption = post is not None and bool(post.caption.strip())
-            if render and Path(render.output_path).exists() and has_caption:
-                ready.append((clip, render))
+            if render and not Path(render.output_path).exists():
+                render = None
+            ready.append((clip, render))
         session.expunge_all()
     order = {"sequential": 0, "highlight": 1}
     return sorted(
@@ -114,19 +165,19 @@ def schedule_clips(
     if clip_ids:
         candidates = [cr for cr in candidates if cr[0].id in clip_ids]
     if not candidates:
-        raise ScheduleError(
-            "No clips ready to post. A clip needs: approved + rendered + caption written."
-        )
+        raise ScheduleError("No clips ready to post. A clip needs: approved + caption written.")
 
     with session_scope() as session:
         active = session.query(ScheduledPost).filter(ScheduledPost.status.in_(ACTIVE)).all()
         active_clip_ids = {p.clip_id for p in active}
-        taken = [p.scheduled_at for p in active if p.status != PostStatus.PUBLISHED]
-        taken += [
-            p.published_at or p.scheduled_at for p in active if p.status == PostStatus.PUBLISHED
-        ]
 
-    times = parse_times(settings.publish_times)
+        def when(p):
+            return as_utc(p.published_at or p.scheduled_at)
+
+        taken = [when(p) for p in active]
+        own_taken = [when(p) for p in active if p.video_id == video_id]
+
+    times, own_max = series_times(video_id, settings)
 
     def slot_times() -> Iterator[datetime]:
         if start_at is not None:
@@ -134,44 +185,49 @@ def schedule_clips(
             first = start_at.astimezone().replace(second=0, microsecond=0)
             yield first
             taken.append(first)
-            yield from free_slots(first, times, settings.publish_max_per_day, taken)
+            own_taken.append(first)
+            yield from free_slots(
+                first, times, settings.publish_max_per_day, taken, own_taken, own_max
+            )
         else:
-            yield from free_slots(local_now(), times, settings.publish_max_per_day, taken)
+            yield from free_slots(
+                local_now(), times, settings.publish_max_per_day, taken, own_taken, own_max
+            )
 
     slots = slot_times()
-
     outcomes: list[ScheduleOutcome] = []
     for clip, render in candidates:
+        title = series_label(clip) or clip.title
         if clip.id in active_clip_ids:
             outcomes.append(
-                ScheduleOutcome(clip.id, clip.title, None, None, "already scheduled or posted")
+                ScheduleOutcome(clip.id, title, None, None, "already scheduled or posted")
             )
             continue
         if set(clip.overlaps or []) & active_clip_ids:
             outcomes.append(
                 ScheduleOutcome(
                     clip.id,
-                    clip.title,
+                    title,
                     None,
                     None,
                     "uses the same footage as a clip already scheduled or posted",
                 )
             )
             continue
-        when = next(slots)
+        slot = next(slots)
         with session_scope() as session:
             post = ScheduledPost(
                 clip_id=clip.id,
                 video_id=clip.video_id,
-                title=clip.title,
-                scheduled_at=when.astimezone(UTC),
-                video_path=render.output_path,
+                title=title,
+                scheduled_at=slot.astimezone(UTC),
+                video_path=render.output_path if render else "",
             )
             session.add(post)
             session.flush()
             post_id = post.id
         active_clip_ids.add(clip.id)
-        outcomes.append(ScheduleOutcome(clip.id, clip.title, post_id, when))
+        outcomes.append(ScheduleOutcome(clip.id, title, post_id, slot))
     return outcomes
 
 

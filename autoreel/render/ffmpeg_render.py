@@ -4,7 +4,7 @@ import subprocess
 from collections.abc import Callable
 from pathlib import Path
 
-from autoreel.media.tools import MediaError, find_tool
+from autoreel.media.tools import NO_WINDOW, MediaError, find_tool
 from autoreel.render.settings import RenderSettings
 
 FADE_IN = 0.25
@@ -122,6 +122,7 @@ def run_render(
         text=True,
         encoding="utf-8",
         errors="replace",
+        creationflags=NO_WINDOW,
     )
     assert process.stdout is not None
     try:

@@ -40,7 +40,11 @@ def check_tool(name: str) -> None:
         return
     try:
         output = subprocess.run(
-            [path, "-version"], capture_output=True, text=True, timeout=15
+            [path, "-version"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         ).stdout
         first_line = output.splitlines()[0] if output else "version unknown"
         report("OK", name, first_line[:70])

@@ -20,6 +20,7 @@ from autoreel.planning.highlights import default_max_clips, select_highlights
 from autoreel.planning.schema import DurationRules, PlannedClip, PlanningError
 from autoreel.planning.scoring import PlanContext, score_clip
 from autoreel.planning.sequential import plan_sequential
+from autoreel.planning.suspense import sentence_suspense
 from autoreel.transcription.engine import TranscriptionError
 from autoreel.transcription.service import load_transcript
 
@@ -98,8 +99,10 @@ def plan_clips(
     llm=None,
     on_status: StatusCallback | None = None,
     settings: Settings | None = None,
+    split_style: str | None = None,
 ) -> PlanResult:
     settings = settings or get_settings()
+    split_style = split_style or settings.split_style
     rules = rules or rules_from_settings(settings)
     status = on_status or (lambda _msg: None)
     warnings: list[str] = []
@@ -147,8 +150,14 @@ def plan_clips(
 
         clips: list[PlannedClip] = []
         if mode in (ProcessingMode.SEQUENTIAL, ProcessingMode.HYBRID):
-            for number, (first, last) in enumerate(plan_sequential(ctx), 1):
-                clips.append(_make_clip(ctx, "sequential", first, last, part_number=number))
+            parts = plan_sequential(ctx, style=split_style)
+            for number, (first, last) in enumerate(parts, 1):
+                clip = _make_clip(ctx, "sequential", first, last, part_number=number)
+                if split_style == "suspense" and number < len(parts):
+                    ending = sentence_suspense(sentences, last, ctx.median_wps)
+                    why = ", ".join(ending.reasons) or "no clear cliffhanger here"
+                    clip.explanation.append(f"Ends with suspense {ending.score:.2f}/1 ({why})")
+                clips.append(clip)
         if mode in (ProcessingMode.HIGHLIGHTS, ProcessingMode.HYBRID):
             limit = max_clips or default_max_clips(transcript.duration)
             for rank, cand in enumerate(select_highlights(ctx, limit), 1):
@@ -183,7 +192,10 @@ def plan_clips(
             if clip.kind == "sequential":
                 clip.title = f"Part {clip.part_number}: {clip.title}"
 
-        plan_id = _save_plan(video_id, mode, rules, embedder_name, llm_model, clips, settings)
+        rules_saved = rules.model_copy()
+        plan_id = _save_plan(
+            video_id, mode, rules_saved, embedder_name, llm_model, clips, settings, split_style
+        )
     except Exception as exc:
         update_active_job(video_id, status=JobStatus.FAILED, error_message=str(exc)[:1000])
         raise
@@ -192,13 +204,15 @@ def plan_clips(
     return PlanResult(plan_id, clips, embedder_name, llm_model, warnings)
 
 
-def _save_plan(video_id, mode, rules, embedder_name, llm_model, clips, settings) -> str:
+def _save_plan(
+    video_id, mode, rules, embedder_name, llm_model, clips, settings, split_style="topic"
+) -> str:
     with session_scope() as session:
         plan = ClipPlan(
             id=new_id(),
             video_id=video_id,
             mode=mode,
-            rules=rules.model_dump(),
+            rules=rules.model_dump() | {"split_style": split_style},
             embedder=embedder_name,
             llm_model=llm_model,
         )

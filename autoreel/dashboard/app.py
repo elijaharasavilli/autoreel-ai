@@ -40,7 +40,13 @@ from autoreel.dashboard.data import (  # noqa: E402
 from autoreel.dashboard.runner import TaskRunner, tail  # noqa: E402
 from autoreel.database import init_db  # noqa: E402
 from autoreel.ingest import ingest_video  # noqa: E402
+from autoreel.media.deletion import DeleteError, delete_video  # noqa: E402
 from autoreel.media.tools import MediaError  # noqa: E402
+from autoreel.media.video_options import (  # noqa: E402
+    detect_and_save,
+    set_own_subtitles,
+    subtitle_status,
+)
 from autoreel.models import ClipStatus, ProcessingMode  # noqa: E402
 from autoreel.planning.service import latest_plan_clips  # noqa: E402
 from autoreel.publish.account import connect, load_account  # noqa: E402
@@ -54,6 +60,7 @@ from autoreel.publish.scheduler import (  # noqa: E402
     reschedule_post,
     schedule_clips,
 )
+from autoreel.series.service import get_series, name_from_filename, set_series  # noqa: E402
 
 MODE_HELP = {
     "hybrid": "Hybrid: story parts and best moments",
@@ -93,9 +100,14 @@ def start_task(video_id: str, name: str, args: list[str]) -> None:
 # ---------------------------------------------------------------- Add video
 def page_add_video() -> None:
     st.header("Add a video")
+    series_name = st.text_input(
+        "Series name (shown as 'Sand Falling \u2022 Part 1' on every part)",
+        placeholder="e.g. Sand Falling - leave empty to use the file name",
+    )
     mode = st.radio(
         "What kind of clips do you want?",
         list(MODE_HELP),
+        index=list(MODE_HELP).index("sequential"),
         format_func=MODE_HELP.get,
         horizontal=True,
     )
@@ -140,6 +152,10 @@ def page_add_video() -> None:
     for warning in result.warnings:
         st.warning(warning)
     st.session_state["video_id"] = result.video_id
+    chosen_name = series_name.strip() or name_from_filename(source.name.split("_", 2)[-1])
+    if chosen_name and mode == "sequential":
+        info = set_series(result.video_id, chosen_name)
+        st.success(f"Series: {info.name}  (#{info.hashtag})")
     if auto_start and info.has_audio:
         start_task(
             result.video_id, "Transcribe + plan", ["process", result.video_id, "--mode", mode]
@@ -222,10 +238,24 @@ def actions(video: VideoRow, busy: bool) -> None:
         )
         if hi > lo:
             preferred = st.slider(
-                "Preferred length", lo, hi, min(max(60, lo), hi), key=f"pref-{video.id}"
+                "Preferred length",
+                lo,
+                hi,
+                int(min(max(settings.clip_preferred_seconds, lo), hi)),
+                key=f"pref-{video.id}",
             )
         else:
             preferred = lo
+        split = st.selectbox(
+            "How to split story parts",
+            ["suspense", "topic"],
+            index=0 if settings.split_style == "suspense" else 1,
+            format_func={
+                "suspense": "End on cliffhangers (suspense)",
+                "topic": "Calm breaks (topic change)",
+            }.get,
+            key=f"split-{video.id}",
+        )
         no_llm = st.checkbox("Skip AI titles (faster)", key=f"nollm-{video.id}")
         if st.button("Plan again", key=f"plan-{video.id}", disabled=busy):
             args = [
@@ -239,6 +269,8 @@ def actions(video: VideoRow, busy: bool) -> None:
                 str(preferred),
                 "--max",
                 str(hi),
+                "--split",
+                split,
             ]
             if no_llm:
                 args.append("--no-llm")
@@ -310,6 +342,8 @@ def clip_cards(video: VideoRow) -> None:
         if wanted and clip.status != wanted:
             continue
         label = f"Part {clip.part_number}" if clip.kind == "sequential" else f"Top {clip.rank}"
+        if clip.kind == "sequential" and (card_series := get_series(clip.video_id)):
+            label = f"{card_series.name} \u2022 Part {clip.part_number}"
         icon = {"approved": "\u2705", "rejected": "\u274c"}.get(clip.status.value, "\u23f3")
         with st.container(border=True):
             left, right = st.columns([3, 2])
@@ -426,6 +460,89 @@ def page_videos() -> None:
     cols[2].metric("Step", (video.stage or "added").replace("_", " "))
     cols[3].metric("Status", video.status or "-")
 
+    series = get_series(video.id)
+    with st.container(border=True):
+        c1, c2 = st.columns([3, 1])
+        new_name = c1.text_input(
+            "Series name",
+            series.name if series else "",
+            placeholder="e.g. Sand Falling",
+            key=f"series-{video.id}",
+        )
+        c2.write("")
+        if c2.button("Save name", key=f"series-save-{video.id}") and new_name.strip():
+            info = set_series(video.id, new_name)
+            notify(f"Series name saved: {info.name}")
+            st.rerun()
+        if series:
+            st.caption(
+                f"Every part: '{series.name} \u2022 Part N' on the cover and caption, "
+                f"hashtag #{series.hashtag}, color {series.color}"
+            )
+        else:
+            st.caption("No series name yet: parts are labelled 'Part N' only.")
+
+    with st.container(border=True):
+        choice, detected, confidence = subtitle_status(video.id)
+        found = (
+            "not checked yet"
+            if detected is None
+            else (f"found ({confidence:.0%} sure)" if detected else "not found")
+        )
+        options = {
+            "auto": f"Automatic (subtitles in the video: {found})",
+            "own": "The video already has subtitles: don't add ours",
+            "ours": "Add AutoReel subtitles",
+        }
+        current = "auto" if choice is None else ("own" if choice else "ours")
+        picked = st.radio(
+            "Subtitles",
+            list(options),
+            index=list(options).index(current),
+            format_func=options.get,
+            key=f"subs-{video.id}",
+        )
+        if picked != current:
+            set_own_subtitles(video.id, None if picked == "auto" else picked == "own")
+            notify("Subtitle setting saved. Parts not posted yet will use it.")
+            st.rerun()
+        if detected is None and st.button(
+            "Check the video for subtitles now", key=f"subs-check-{video.id}"
+        ):
+            with st.spinner("Looking at frames from the video..."):
+                try:
+                    result = detect_and_save(video.id)
+                    notify(
+                        "Subtitles found in the video"
+                        if result.has_captions
+                        else "No subtitles found in the video"
+                    )
+                except Exception as exc:  # e.g. not transcribed yet
+                    st.error(f"Could not check: {exc}")
+            st.rerun()
+
+    with st.expander("Delete this video"):
+        st.caption("Reels already on Instagram are never deleted.")
+        c1, c2 = st.columns(2)
+        confirm = st.checkbox("Yes, I want to delete it", key=f"del-ok-{video.id}")
+        if c1.button(
+            "Delete files only (keep stats)", disabled=not confirm, key=f"del-files-{video.id}"
+        ):
+            try:
+                freed = delete_video(video.id).freed_bytes
+                notify(f"Deleted files: {freed / 1024**2:.0f} MB freed")
+            except DeleteError as exc:
+                st.error(str(exc))
+            st.rerun()
+        if c2.button("Delete everything", disabled=not confirm, key=f"del-all-{video.id}"):
+            try:
+                delete_video(video.id, everything=True)
+                st.session_state.pop("video_id", None)
+                notify("Video removed from AutoReel")
+            except DeleteError as exc:
+                st.error(str(exc))
+            st.rerun()
+
     busy = task_panel(video)
     st.divider()
     actions(video, busy)
@@ -504,7 +621,10 @@ def page_publish() -> None:
             names = {v.id: f"{v.filename} \u00b7 {v.created}" for v in videos}
             chosen = st.selectbox("Video", list(names), format_func=names.get, key="pub-video")
             ready = ready_clips(chosen)
-            st.caption(f"{len(ready)} clip(s) ready (approved + rendered + caption written).")
+            st.caption(
+                f"{len(ready)} clip(s) ready (approved + caption written). "
+                "Parts are rendered automatically shortly before they are posted."
+            )
             if ready and st.button("Schedule ready clips at the next free times"):
                 try:
                     outcomes = schedule_clips(chosen)
@@ -549,6 +669,13 @@ def page_publish() -> None:
 
                     reschedule_post(post.id, datetime.now().astimezone())
                     notify("Will be posted at the worker's next check")
+                    st.rerun()
+            elif post.status.value == "published":
+                if st.button("Post again (I deleted it on Instagram)", key=f"repost-{post.id}"):
+                    from autoreel.publish.publisher import repost
+
+                    repost(post.id)
+                    notify("Back in the queue: it will be rendered again and posted")
                     st.rerun()
             elif post.status.value in ("failed", "cancelled"):
                 if st.button("Try again", key=f"retry-{post.id}"):

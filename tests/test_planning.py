@@ -142,3 +142,50 @@ def test_hook_never_starts_mid_thought():
     assert pick_hook_sentence(sentences, 0) == "The town was quiet."
     only_lower = make_sentences(["digging they said our tunnel was weak."])
     assert short_hook(pick_hook_sentence(only_lower)).startswith("Digging")
+
+
+# ------------------------------------------------------------------ suspense splitting
+def test_cliffhanger_sentences_score_higher():
+    from autoreel.planning.suspense import sentence_suspense
+
+    sentences = make_sentences(
+        [
+            "We had a quiet breakfast together.",
+            "Suddenly the lights went out and I heard a scream behind the door?",
+        ]
+    )
+    calm = sentence_suspense(sentences, 0, 2.0)
+    tense = sentence_suspense(sentences, 1, 2.0)
+    assert tense.score > calm.score + 0.4
+    assert "open question" in tense.reasons
+
+
+def _story(cliff_at):
+    texts = []
+    for i in range(24):
+        if i in cliff_at:
+            texts.append(f"Suddenly the door opened and nobody knew what was behind it {i}?")
+        else:
+            texts.append(f"We walked along the quiet road number {i} in the town.")
+    return make_sentences(texts, seconds=9.0, gap=0.2)
+
+
+def test_suspense_split_ends_parts_on_cliffhangers():
+    rules = DurationRules(min_seconds=60, preferred_seconds=90, max_seconds=130)
+    cliffs = {7, 15}  # parts of ~74 s and ~74 s if cut there
+    ctx = make_context(_story(cliffs), rules)
+    parts = plan_sequential(ctx, style="suspense")
+    endings = {last for _, last in parts[:-1]}
+    assert endings == cliffs
+    for first, last in parts:
+        assert ctx.span(first, last) <= rules.max_seconds
+    topic_parts = plan_sequential(ctx, style="topic")
+    assert {last for _, last in topic_parts[:-1]} != cliffs  # topic mode ignores suspense
+
+
+def test_default_lengths_are_one_and_a_half_to_three_minutes():
+    from autoreel.config import Settings
+
+    s = Settings()
+    assert (s.clip_min_seconds, s.clip_max_seconds) == (90.0, 180.0)
+    assert s.split_style == "suspense"

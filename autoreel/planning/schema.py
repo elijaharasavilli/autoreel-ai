@@ -10,9 +10,9 @@ class PlanningError(Exception):
 
 
 class DurationRules(BaseModel):
-    min_seconds: float = 30.0
-    preferred_seconds: float = 60.0
-    max_seconds: float = 90.0
+    min_seconds: float = 90.0
+    preferred_seconds: float = 120.0
+    max_seconds: float = 180.0
     hard_max_seconds: float = 180.0
 
     @model_validator(mode="after")

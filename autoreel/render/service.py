@@ -15,6 +15,7 @@ from autoreel.models import Clip, ClipPlan, ClipStatus, JobStatus, Render, Video
 from autoreel.render.ffmpeg_render import SUBTITLE_FILE, build_command, run_render
 from autoreel.render.settings import RenderSettings, part_label
 from autoreel.render.subtitles import build_ass, clip_words
+from autoreel.series.service import series_label
 from autoreel.transcription.service import load_transcript
 
 log = logging.getLogger(__name__)
@@ -116,6 +117,10 @@ def render_clips(
         )
 
     words = [w for s in load_transcript(video_id, settings).sentences for w in s.words]
+    from autoreel.media.video_options import video_has_own_subtitles
+
+    if video_has_own_subtitles(video_id):  # the video already has subtitles: don't add ours
+        rs = rs.model_copy(update={"theme": "none"})
     out_dir = settings.outputs_dir / video_id
     out_dir.mkdir(parents=True, exist_ok=True)
     update_active_job(video_id, status=JobStatus.RUNNING, current_stage="rendering", progress=0.0)
@@ -123,7 +128,9 @@ def render_clips(
     parts_in_plan = _parts_per_plan({c.plan_id for c in clips})
     results: list[RenderResult] = []
     for index, clip in enumerate(clips, 1):
-        label = part_label(clip.part_number, parts_in_plan.get(clip.plan_id, 0), rs)
+        label = series_label(clip) or part_label(
+            clip.part_number, parts_in_plan.get(clip.plan_id, 0), rs
+        )
         results.append(
             _render_one(
                 clip,
@@ -240,3 +247,22 @@ def _render_one(
     return RenderResult(
         clip.id, clip.title, output if status == "done" else None, status, checks, error
     )
+
+
+def render_clip_now(clip_id: str, settings: Settings | None = None) -> Path:
+    """Render one clip (if needed) and return the video file. Used shortly before posting."""
+    from autoreel.render.settings import settings_from_config
+
+    settings = settings or get_settings()
+    with session_scope() as session:
+        clip = session.get(Clip, clip_id)
+        if clip is None:
+            raise RenderError(f"No clip {clip_id}")
+        video_id = clip.video_id
+    results = render_clips(
+        video_id, settings_from_config(settings), clip_ids=[clip_id], settings=settings
+    )
+    result = results[0]
+    if result.output_path is None:
+        raise RenderError(f"Rendering failed: {result.error}")
+    return result.output_path

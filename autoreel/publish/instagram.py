@@ -150,6 +150,9 @@ class InstagramClient:
         )
         return str(result["id"])
 
+    def comment(self, media_id: str, message: str) -> str:
+        return str(self._call("POST", f"{media_id}/comments", {"message": message})["id"])
+
     def container_status(self, container_id: str) -> tuple[str, str]:
         result = self._call("GET", container_id, {"fields": "status_code,status"})
         return result.get("status_code", "UNKNOWN"), result.get("status", "")
