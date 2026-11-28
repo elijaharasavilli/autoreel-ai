@@ -508,6 +508,41 @@ def cmd_delete_video(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_take_down(args: argparse.Namespace) -> int:
+    from autoreel.publish.account import get_client
+    from autoreel.publish.drafts import take_down
+
+    answer = input("Delete this Reel from Instagram and keep it as a draft? Type yes: ")
+    if answer.strip().lower() != "yes":
+        print("Nothing deleted.")
+        return 1
+    try:
+        client, _ = get_client()
+        outcome = take_down(client, args.post_id)
+    except InstagramError as exc:
+        print(f"[ERROR] {exc}")
+        return 1
+    print(f"Deleted {outcome.title}; saved as a draft. " + "; ".join(outcome.notes))
+    print("Post it again with: python -m autoreel.cli repost " + args.post_id)
+    return 0
+
+
+def cmd_rearrange(args: argparse.Namespace) -> int:
+    from datetime import date as _date
+
+    from autoreel.publish.scheduler import rearrange_waiting
+
+    start = _date.fromisoformat(args.start) if args.start else None
+    results = rearrange_waiting(start)
+    if not results:
+        print("Nothing waiting to be posted.")
+        return 0
+    for title, when in results:
+        print(f"{when:%a %d %b %H:%M}  {title}")
+    print(f"{len(results)} post(s) rearranged. Published posts were not touched.")
+    return 0
+
+
 def cmd_repost(args: argparse.Namespace) -> int:
     from autoreel.publish.publisher import repost
 
@@ -634,6 +669,22 @@ def cmd_resume(args: argparse.Namespace) -> int:
 def cmd_status(args: argparse.Namespace) -> int:
     print(status_text(get_settings()))
     return 0
+
+
+def cmd_telegram_test(args: argparse.Namespace) -> int:
+    from autoreel.automation.telegram import telegram_check
+
+    ok, message = telegram_check()
+    print(("[OK] " if ok else "[PROBLEM] ") + message)
+    return 0 if ok else 1
+
+
+def cmd_post_now_next(args: argparse.Namespace) -> int:
+    from autoreel.publish.scheduler import post_next_now
+
+    post, message = post_next_now(" ".join(args.series or []))
+    print(message)
+    return 0 if post else 1
 
 
 def cmd_series(args: argparse.Namespace) -> int:
@@ -816,6 +867,21 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("video_id")
     p.add_argument("--everything", action="store_true", help="also remove it from the app")
     p.set_defaults(func=cmd_delete_video)
+
+    p = sub.add_parser("telegram-test", help="check Telegram and send a test message")
+    p.set_defaults(func=cmd_telegram_test)
+
+    p = sub.add_parser("post-next", help="post the next waiting part soon (Autopilot posts it)")
+    p.add_argument("series", nargs="*", help="any word of the series name, e.g. weak")
+    p.set_defaults(func=cmd_post_now_next)
+
+    p = sub.add_parser("take-down", help="delete a Reel on Instagram, keep it as a draft")
+    p.add_argument("post_id")
+    p.set_defaults(func=cmd_take_down)
+
+    p = sub.add_parser("rearrange", help="give all waiting parts fresh times (from tomorrow)")
+    p.add_argument("--from", dest="start", help="first day, e.g. 2026-11-29 (default tomorrow)")
+    p.set_defaults(func=cmd_rearrange)
 
     p = sub.add_parser("repost", help="post again a Reel you deleted on Instagram")
     p.add_argument("post_id")

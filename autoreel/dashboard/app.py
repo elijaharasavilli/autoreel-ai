@@ -671,11 +671,43 @@ def page_publish() -> None:
                     notify("Will be posted at the worker's next check")
                     st.rerun()
             elif post.status.value == "published":
-                if st.button("Post again (I deleted it on Instagram)", key=f"repost-{post.id}"):
+                c1, c2 = st.columns(2)
+                if c1.button("Post again (I deleted it on Instagram)", key=f"repost-{post.id}"):
                     from autoreel.publish.publisher import repost
 
                     repost(post.id)
                     notify("Back in the queue: it will be rendered again and posted")
+                    st.rerun()
+                sure = c2.checkbox("Sure?", key=f"td-ok-{post.id}")
+                if c2.button(
+                    "Take off Instagram, keep as draft", key=f"td-{post.id}", disabled=not sure
+                ):
+                    from autoreel.publish.account import get_client
+                    from autoreel.publish.drafts import take_down
+
+                    try:
+                        client, _ = get_client()
+                        take_down(client, post.id)
+                        notify("Deleted on Instagram and saved as a draft")
+                    except InstagramError as exc:
+                        st.error(f"Could not delete: {exc}")
+                    st.rerun()
+            elif post.status.value == "draft":
+                st.caption(
+                    "Draft: edit its caption on Videos & clips, then post it again. "
+                    "Later parts of the series wait for it."
+                )
+                c1, c2 = st.columns(2)
+                if c1.button("Post again now", key=f"pd-{post.id}"):
+                    from autoreel.publish.drafts import post_draft
+
+                    post_draft(post.id)
+                    notify("Posting again within a few minutes")
+                    st.rerun()
+                if c2.button("Remove draft (series goes on)", key=f"dd-{post.id}"):
+                    from autoreel.publish.drafts import drop_draft
+
+                    drop_draft(post.id)
                     st.rerun()
             elif post.status.value in ("failed", "cancelled"):
                 if st.button("Try again", key=f"retry-{post.id}"):

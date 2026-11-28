@@ -13,6 +13,9 @@ Runs fully locally and free: Python, FFmpeg, faster-whisper and Ollama.
 - [x] Phase 7: grounded Instagram captions, hashtag filtering, review flags, editable post text
 - [x] Phase 8: scheduled Instagram publishing (queue, worker, retries, duplicate protection, temporary public link)
 - [x] Phase 9: Instagram insights collection, analytics dashboard, evidence-based suggestions
+- [x] Telegram /delete + /confirm: take a Reel off Instagram, keep it as a draft, /postdraft to repost
+- [x] Telegram /postnow: post the next part right away (others keep their times)
+- [x] Interrupted videos continue automatically after a restart; one job per video
 - [x] Own-subtitle detection (no OCR): videos that already have subtitles don't get a second set
 - [x] Learns from analytics: best captions become examples, measured lessons guide new captions
 - [x] Delete videos (files only or everything), full video auto-deleted 3 days after its last part
@@ -69,6 +72,8 @@ python -m autoreel.cli series <video_id> Sand Falling        # set the series na
 python -m autoreel.cli render-upcoming                       # render parts due soon
 python -m autoreel.cli cleanup                               # delete old posted clips
 python -m autoreel.cli repost <post_id>                      # post again a deleted Reel
+python -m autoreel.cli post-next [series word]               # post the next part soon
+python -m autoreel.cli telegram-test                         # check Telegram
 python -m autoreel.cli delete-video <video_id>               # free space (stats kept)
 python -m autoreel.cli telegram-setup                        # connect your Telegram bot
 python -m autoreel.cli weekly-report                         # weekly summary now

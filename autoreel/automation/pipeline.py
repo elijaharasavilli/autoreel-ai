@@ -10,10 +10,12 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
+from autoreel.automation.state import load_state, update_state
 from autoreel.captions.service import generate_captions
 from autoreel.config import Settings, get_settings
 from autoreel.database import session_scope
 from autoreel.ingest import ingest_video
+from autoreel.media.locks import VideoBusyError, lock_owner
 from autoreel.media.probe import SUPPORTED_EXTENSIONS
 from autoreel.media.video_options import detect_and_save
 from autoreel.models import Clip, ClipStatus, ProcessingMode, Series
@@ -95,6 +97,19 @@ def _series_name_for(path: Path) -> tuple[str, bool]:
     return f"Story {count + 1}", False
 
 
+def _pending(settings: Settings) -> dict[str, dict]:
+    return dict(load_state(settings).get("pending_videos", {}))
+
+
+def _set_pending(settings: Settings, video_id: str, info: dict | None) -> None:
+    pending = _pending(settings)
+    if info is None:
+        pending.pop(video_id, None)
+    else:
+        pending[video_id] = info
+    update_state(settings, pending_videos=pending)
+
+
 def process_video_file(path: Path, settings: Settings | None = None, steps=None) -> PipelineResult:
     """Run the whole pipeline for one inbox file. `steps` lets tests replace heavy work."""
     settings = settings or get_settings()
@@ -111,28 +126,48 @@ def process_video_file(path: Path, settings: Settings | None = None, steps=None)
             if from_file
             else f"Series name set to '{series_name}' (rename it in the dashboard)."
         )
+        # Remember it: if Autopilot is stopped half-way, it continues after the restart.
+        _set_pending(settings, result.video_id, {"file": path.name, "note": name_note})
+    except Exception as exc:
+        log.exception("Pipeline failed for %s", path.name)
+        result.ok = False
+        result.message = str(exc)[:500]
+        return result
+    return continue_video(result.video_id, path.name, name_note, settings, steps)
 
-        steps.get("transcribe", transcribe_video)(result.video_id)
+
+def continue_video(
+    video_id: str, file_name: str, name_note: str, settings: Settings, steps=None
+) -> PipelineResult:
+    """Everything after the file is added: transcribe, plan, captions (and schedule in full mode).
+
+    Every step resumes or skips finished work, so calling it again after an interruption is safe.
+    """
+    steps = steps or {}
+    result = PipelineResult(file_name, video_id)
+    try:
+        steps.get("transcribe", transcribe_video)(video_id)
         subtitle_note = ""
         try:
-            detection = steps.get("detect", detect_and_save)(result.video_id)
+            detection = steps.get("detect", detect_and_save)(video_id)
             if detection.has_captions:
                 subtitle_note = " The video already has subtitles, so AutoReel won't add its own."
         except Exception as exc:  # never stop the pipeline for this check
             log.warning("Subtitle check failed: %s", exc)
-        planned = steps.get("plan", plan_clips)(result.video_id, mode)
+        mode = ProcessingMode(settings.autopilot_clip_mode)
+        planned = steps.get("plan", plan_clips)(video_id, mode)
         result.clips_planned = len(planned.clips)
 
         if settings.autopilot_mode == "full":
-            approved = choose_clips_to_approve(result.video_id, settings)
+            approved = choose_clips_to_approve(video_id, settings)
             with session_scope() as session:
                 for clip in session.query(Clip).filter(Clip.id.in_(approved)).all():
                     clip.status = ClipStatus.APPROVED
             result.clips_approved = len(approved)
             if approved:
-                generate_captions(result.video_id)
+                generate_captions(video_id)
                 try:  # parts are rendered later, shortly before posting
-                    outcomes = schedule_clips(result.video_id)
+                    outcomes = schedule_clips(video_id)
                     result.posts_scheduled = sum(o.post_id is not None for o in outcomes)
                 except ScheduleError as exc:
                     result.message = str(exc)
@@ -141,13 +176,26 @@ def process_video_file(path: Path, settings: Settings | None = None, steps=None)
                 f"{result.posts_scheduled} scheduled.{subtitle_note}"
             )
         else:
-            generate_captions(result.video_id, include_all=True)
+            generate_captions(video_id, include_all=True)
             result.message = (
                 f"{name_note} {result.clips_planned} parts are ready for review in the "
                 f"dashboard. Approve them, then schedule on the Publish page.{subtitle_note}"
             )
+    except VideoBusyError as exc:  # someone else is on it; try again later
+        result.ok = False
+        result.message = str(exc)
+        return result
     except Exception as exc:  # report the problem, keep the file safe for a retry
-        log.exception("Pipeline failed for %s", path.name)
+        log.exception("Pipeline failed for %s", file_name)
         result.ok = False
         result.message = str(exc)[:500]
+    _set_pending(settings, video_id, None)
     return result
+
+
+def interrupted_videos(settings: Settings | None = None) -> list[tuple[str, dict]]:
+    """Videos whose processing was stopped half-way (Autopilot restarted, laptop off)."""
+    settings = settings or get_settings()
+    return [
+        (vid, info) for vid, info in _pending(settings).items() if not lock_owner(vid, settings)
+    ]

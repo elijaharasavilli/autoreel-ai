@@ -97,8 +97,25 @@ def transcribe_video(
     on_progress: ProgressCallback | None = None,
     settings: Settings | None = None,
 ) -> TranscribeResult:
-    """Transcribe a video. Safe to stop with Ctrl+C: the next run resumes."""
+    """Transcribe a video. Safe to stop with Ctrl+C: the next run resumes.
+
+    Only one program can transcribe a video at a time; a second one gets a clear error.
+    """
+    from autoreel.media.locks import video_lock
+
     settings = settings or get_settings()
+    with video_lock(video_id, settings):
+        return _transcribe_video(video_id, language, force, engine, on_progress, settings)
+
+
+def _transcribe_video(
+    video_id: str,
+    language: str | None,
+    force: bool,
+    engine: TranscriptionEngine | None,
+    on_progress: ProgressCallback | None,
+    settings: Settings,
+) -> TranscribeResult:
     engine = engine or FasterWhisperEngine(settings)
 
     with session_scope() as session:
@@ -187,7 +204,10 @@ def transcribe_video(
             sentences=build_sentences(kept),
         )
         files = write_all(transcript, work)
-        partial.unlink(missing_ok=True)
+        try:
+            partial.unlink(missing_ok=True)
+        except OSError as exc:  # the result is already saved; a leftover file is harmless
+            log.warning("Could not delete %s: %s", partial, exc)
         _save_record(transcript, files["json"])
     except KeyboardInterrupt:
         update_active_job(video_id, status=JobStatus.PENDING, current_stage="transcription_paused")

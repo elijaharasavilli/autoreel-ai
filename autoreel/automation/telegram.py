@@ -110,3 +110,34 @@ class Notifier:
             self.bot.send(self.chat_id, text)
         except TelegramError as exc:
             log.warning("Could not send Telegram message: %s", exc)
+
+
+def telegram_check(settings: Settings | None = None, send_test: bool = True) -> tuple[bool, str]:
+    """Explain exactly what is wrong with Telegram (never prints the token)."""
+    settings = settings or get_settings()
+    token = settings.telegram_bot_token.strip()
+    if not token:
+        return False, (
+            "No bot token found. In .env the line must be on its own line:\n"
+            "AUTOREEL_TELEGRAM_BOT_TOKEN=123456789:ABC...  (not after a # comment)"
+        )
+    if ":" not in token or not token.split(":")[0].isdigit():
+        return False, "The bot token looks incomplete. Copy it again from @BotFather."
+    chat = saved_chat_id(settings)
+    if not chat:
+        return False, "No chat saved. Send /start to your bot, then run: telegram-setup"
+    if not send_test:
+        return True, "Telegram is set up."
+    try:
+        TelegramBot(token).send(chat, "AutoReel test message: Telegram works!")
+    except TelegramError as exc:
+        text = str(exc)
+        if "Unauthorized" in text or "401" in text:
+            return False, "Telegram says the token is wrong or revoked. Use the newest token."
+        if "chat not found" in text.lower() or "403" in text:
+            return (
+                False,
+                "The bot can't reach your chat. Send /start to the bot, run telegram-setup.",
+            )
+        return False, f"Telegram error: {text}"
+    return True, "Test message sent. Check your phone!"

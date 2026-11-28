@@ -51,7 +51,7 @@ class InstagramClient:
         url = f"{base}/{path.lstrip('/')}"
         data = None
         params = {k: v for k, v in (params or {}).items() if v is not None}
-        if method == "GET":
+        if method in ("GET", "DELETE"):
             if params:
                 url += "?" + urllib.parse.urlencode(params)
         else:
@@ -152,6 +152,12 @@ class InstagramClient:
 
     def comment(self, media_id: str, message: str) -> str:
         return str(self._call("POST", f"{media_id}/comments", {"message": message})["id"])
+
+    def delete(self, object_id: str) -> None:
+        """Delete a Reel, Story or comment (needs Meta's media-deleting permission)."""
+        result = self._call("DELETE", object_id)
+        if isinstance(result, dict) and result.get("success") is False:
+            raise InstagramError("Instagram did not confirm the deletion.")
 
     def container_status(self, container_id: str) -> tuple[str, str]:
         result = self._call("GET", container_id, {"fields": "status_code,status"})

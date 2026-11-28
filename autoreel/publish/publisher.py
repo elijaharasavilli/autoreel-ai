@@ -12,7 +12,14 @@ from autoreel.config import Settings, get_settings
 from autoreel.database import session_scope
 from autoreel.media.probe import probe_video
 from autoreel.media.tools import MediaError, find_tool, run_tool, short_error
-from autoreel.models import Clip, PostStatus, ScheduledPost, SeriesComment, StoryPost
+from autoreel.models import (
+    Clip,
+    PostedComment,
+    PostStatus,
+    ScheduledPost,
+    SeriesComment,
+    StoryPost,
+)
 from autoreel.publish.instagram import InstagramError
 from autoreel.publish.tunnel import public_urls_for
 from autoreel.render.cover import make_cover
@@ -164,7 +171,12 @@ def waiting_for_part(post_id: str) -> str | None:
             .filter(
                 ScheduledPost.clip_id.in_(earlier_ids),
                 ScheduledPost.status.in_(
-                    [PostStatus.SCHEDULED, PostStatus.PUBLISHING, PostStatus.FAILED]
+                    [
+                        PostStatus.SCHEDULED,
+                        PostStatus.PUBLISHING,
+                        PostStatus.FAILED,
+                        PostStatus.DRAFT,
+                    ]
                 ),
             )
             .all()
@@ -191,8 +203,12 @@ def _comment_on_previous_part(client, post_id: str, clip_id: str) -> str | None:
         f"{name}Part {clip.part_number} is out now! \U0001f449 Watch it on our profile{handle}{tag}"
     )
     try:
-        client.comment(previous.media_id, message)
+        comment_id = client.comment(previous.media_id, message)
         status, error, note = "posted", None, f"comment on Part {clip.part_number - 1}: posted"
+        with session_scope() as session:
+            session.add(
+                PostedComment(post_id=post_id, on_media_id=previous.media_id, comment_id=comment_id)
+            )
     except InstagramError as exc:
         status, error, note = "failed", str(exc)[:500], f"comment not posted ({exc})"
     with session_scope() as session:

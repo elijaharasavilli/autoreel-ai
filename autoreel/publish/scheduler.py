@@ -265,3 +265,93 @@ def reschedule_post(post_id: str, when: datetime) -> None:
         post.scheduled_at = when.astimezone(UTC)
         post.status = PostStatus.SCHEDULED
         post.last_error = None
+
+
+def _simple(text: str) -> str:
+    return "".join(ch for ch in text.lower() if ch.isalnum())
+
+
+def post_next_now(name: str = "") -> tuple[ScheduledPost | None, str]:
+    """Move the next waiting part (of the named series, if given) to 'now'.
+
+    Only that one post moves; every other post keeps its usual time.
+    Returns (post, message). Parts always stay in order, so it is always
+    the earliest part of a series that is posted.
+    """
+    wanted = _simple(name)
+    with session_scope() as session:
+        posts = (
+            session.query(ScheduledPost)
+            .filter(ScheduledPost.status == PostStatus.SCHEDULED)
+            .order_by(ScheduledPost.scheduled_at)
+            .all()
+        )
+        if wanted:
+            posts = [p for p in posts if wanted in _simple(p.title)]
+        if not posts:
+            hint = f" matching '{name}'" if name else ""
+            return None, f"No waiting posts{hint}. Send /queue to see what is scheduled."
+        post = posts[0]
+        planned = as_local(post.scheduled_at)
+        now = datetime.now(UTC)
+        if as_utc(post.scheduled_at) <= now:
+            return post, f"{post.title} is already due and will post within a minute."
+        post.scheduled_at = now
+        post.last_error = f"Posted early on request (was {planned:%a %d %b %H:%M})"
+        session.flush()
+        session.expunge(post)
+    return post, (
+        f"OK! {post.title} (planned {planned:%a %d %b %H:%M}) will start posting within a minute "
+        "(rendering can add a few minutes).\n"
+        "Everything else keeps its usual time."
+    )
+
+
+def rearrange_waiting(start_day: date | None = None, settings: Settings | None = None):
+    """Give every waiting part fresh times from `start_day` (default: tomorrow).
+
+    Each series keeps its own evening times and its parts stay in order, so with
+    two series a day looks like: A part 3, B part 3, A part 4, B part 4.
+    Published posts and drafts are not touched. Returns [(title, new time)].
+    """
+    settings = settings or get_settings()
+    tz = local_now().tzinfo
+    start_day = start_day or (local_now().date() + timedelta(days=1))
+    start = datetime.combine(start_day, time(0, 0), tzinfo=tz) - timedelta(minutes=1)
+
+    with session_scope() as session:
+        waiting = (
+            session.query(ScheduledPost)
+            .filter(ScheduledPost.status.in_([PostStatus.SCHEDULED, PostStatus.FAILED]))
+            .all()
+        )
+        by_video: dict[str, list[tuple[int, str]]] = {}
+        for post in waiting:
+            clip = session.get(Clip, post.clip_id)
+            part = (clip.part_number or 0) if clip else 0
+            by_video.setdefault(post.video_id, []).append((part, post.id))
+        order = {s.video_id: as_utc(s.created_at) for s in session.query(Series).all()}
+    videos = sorted(by_video, key=lambda v: order.get(v, datetime.max.replace(tzinfo=UTC)))
+
+    taken: list[datetime] = []
+    plan: list[tuple[str, datetime]] = []
+    for video_id in videos:
+        times, own_max = series_times(video_id, settings)
+        own: list[datetime] = []
+        slots = free_slots(start, times, settings.publish_max_per_day, taken, own, own_max)
+        for _, post_id in sorted(by_video[video_id]):
+            slot = next(slots)
+            taken.append(slot)
+            own.append(slot)
+            plan.append((post_id, slot))
+
+    results = []
+    with session_scope() as session:
+        for post_id, slot in plan:
+            post = session.get(ScheduledPost, post_id)
+            post.scheduled_at = slot.astimezone(UTC)
+            post.status = PostStatus.SCHEDULED
+            post.attempts = 0
+            post.last_error = None
+            results.append((post.title, slot))
+    return sorted(results, key=lambda r: r[1])

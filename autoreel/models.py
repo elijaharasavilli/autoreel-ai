@@ -60,6 +60,7 @@ class PostStatus(enum.StrEnum):
     PUBLISHED = "published"
     FAILED = "failed"
     CANCELLED = "cancelled"
+    DRAFT = "draft"  # taken off Instagram, kept here to edit and post again
 
 
 class JobStatus(enum.StrEnum):
@@ -343,3 +344,15 @@ class VideoOptions(Base):
     detection_confidence: Mapped[float] = mapped_column(Float, default=0.0)
     source_deleted: Mapped[bool] = mapped_column(default=False)
     updated_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utcnow, onupdate=utcnow)
+
+
+class PostedComment(Base):
+    """Instagram ID of each 'Part N is out' comment, so it can be removed with its part."""
+
+    __tablename__ = "posted_comments"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
+    post_id: Mapped[str] = mapped_column(ForeignKey("scheduled_posts.id", ondelete="CASCADE"))
+    on_media_id: Mapped[str] = mapped_column(String(64))
+    comment_id: Mapped[str] = mapped_column(String(64))
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utcnow)

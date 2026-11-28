@@ -17,7 +17,12 @@ from datetime import time as dtime
 
 from autoreel.analytics.collector import collect_metrics
 from autoreel.analytics.report import build_report
-from autoreel.automation.pipeline import find_new_videos, process_video_file
+from autoreel.automation.pipeline import (
+    continue_video,
+    find_new_videos,
+    interrupted_videos,
+    process_video_file,
+)
 from autoreel.automation.state import heartbeat, is_paused, load_state, update_state
 from autoreel.automation.telegram import Notifier, TelegramBot, TelegramError, saved_chat_id
 from autoreel.automation.weekly import build_weekly_text, save_weekly_report
@@ -39,6 +44,13 @@ HELP = (
     "AutoReel commands:\n"
     "/status - is everything running?\n"
     "/queue - posts coming up\n"
+    "/postnow - post the next part right now\n"
+    "/rearrange - give all waiting parts fresh times from tomorrow\n"
+    "/postnow weak - post the next part of a series (any word of its name)\n"
+    "/delete last - take a Reel off Instagram, keep it as a draft (/delete frank 3)\n"
+    "/drafts - your drafts\n"
+    "/postdraft frank 3 - post a draft again\n"
+    "/dropdraft frank 3 - forget a draft, the series goes on\n"
     "/stats - views, likes and saves\n"
     "/report - weekly report now\n"
     "/pause - stop posting and processing\n"
@@ -71,6 +83,10 @@ def status_text(settings: Settings) -> str:
     if waiting:
         nxt = waiting[0]
         lines.append(f"Next: {as_local(nxt.scheduled_at):%a %d %b %H:%M} - {nxt.title}")
+    from autoreel.automation.telegram import telegram_check
+
+    telegram_ok = telegram_check(settings, send_test=False)[0]
+    lines.append(f"Telegram: {'connected' if telegram_ok else 'NOT working (run telegram-test)'}")
     inbox = list(settings.inbox_dir.glob("*")) if settings.inbox_dir.exists() else []
     lines.append(f"Videos in inbox: {len([p for p in inbox if p.is_file()])}")
     return "\n".join(lines)
@@ -109,6 +125,38 @@ def handle_command(text: str, settings: Settings) -> str:
         return status_text(settings)
     if command == "/queue":
         return queue_text()
+    args = " ".join(text.split()[1:])
+    if command in ("/delete", "/confirm", "/cancel", "/drafts", "/postdraft", "/dropdraft"):
+        from autoreel.publish import drafts
+
+        if command == "/delete":
+            return drafts.ask_to_delete(args, settings)
+        if command == "/confirm":
+            return drafts.confirm_delete(settings)
+        if command == "/cancel":
+            update_state(settings, pending_delete=None)
+            return "OK, nothing deleted."
+        if command == "/drafts":
+            return drafts.drafts_text()
+        if command == "/postdraft":
+            return drafts.post_draft_command(args)
+        return drafts.drop_draft_command(args)
+    if command == "/rearrange":
+        from autoreel.publish.scheduler import rearrange_waiting
+
+        results = rearrange_waiting()
+        if not results:
+            return "Nothing waiting to be posted."
+        lines = [f"- {when:%a %d %b %H:%M}  {title}" for title, when in results[:8]]
+        more = f"\n...and {len(results) - 8} more" if len(results) > 8 else ""
+        return "Rearranged from tomorrow:\n" + "\n".join(lines) + more
+    if command in ("/postnow", "/post"):
+        if is_paused(settings):
+            return "AutoReel is paused. Send /resume first, then /postnow."
+        from autoreel.publish.scheduler import post_next_now
+
+        _, message = post_next_now(" ".join(text.split()[1:]))
+        return message
     if command == "/stats":
         return stats_text()
     if command == "/report":
@@ -205,6 +253,14 @@ class Autopilot:
     def inbox_loop(self) -> None:
         while not self.stop_event.is_set():
             if not is_paused(self.settings):
+                for video_id, info in interrupted_videos(self.settings):
+                    name = info.get("file", video_id)
+                    self.print(f"[INBOX] continuing {name} (it was interrupted)")
+                    self.notify.send(f"Continuing {name}: it was stopped half-way earlier.")
+                    result = continue_video(video_id, name, info.get("note", ""), self.settings)
+                    status = "Done" if result.ok else "Problem"
+                    self.print(f"[INBOX] {status}: {name}: {result.message}")
+                    self.notify.send(f"{status}: {name}\n{result.message}")
                 for path in find_new_videos(self.settings):
                     self.print(f"[INBOX] processing {path.name} (this can take a while)")
                     self.notify.send(f"New video found: {path.name}. Processing started.")
