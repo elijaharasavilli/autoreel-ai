@@ -41,16 +41,37 @@ class PipelineResult:
     ok: bool = True
 
 
-def find_new_videos(settings: Settings, now: float | None = None) -> list[Path]:
-    """Videos in the inbox that have finished copying."""
+def inbox_folders(settings: Settings) -> list[tuple[Path, str]]:
+    """(folder, account key): data/inbox is the default account, data/inbox/<key> the others."""
+    from autoreel.publish.account import list_accounts
+
     settings.ensure_dirs()
+    accounts = list_accounts(settings)
+    folders = [(settings.inbox_dir, accounts[0].key if accounts else "")]
+    for account in accounts:
+        folder = settings.inbox_dir / account.key
+        folder.mkdir(parents=True, exist_ok=True)
+        folders.append((folder, account.key))
+    return folders
+
+
+def account_key_for_inbox_file(path: Path, settings: Settings) -> str:
+    for folder, key in inbox_folders(settings):
+        if path.parent.resolve() == folder.resolve():
+            return key
+    return ""
+
+
+def find_new_videos(settings: Settings, now: float | None = None) -> list[Path]:
+    """Videos in the inbox (and each account's inbox folder) that have finished copying."""
     now = now or time.time()
     ready = []
-    for path in sorted(settings.inbox_dir.iterdir()):
-        if not path.is_file() or path.suffix.lower() not in SUPPORTED_EXTENSIONS:
-            continue
-        if now - path.stat().st_mtime >= STABLE_SECONDS:
-            ready.append(path)
+    for folder, _key in inbox_folders(settings):
+        for path in sorted(folder.iterdir()):
+            if not path.is_file() or path.suffix.lower() not in SUPPORTED_EXTENSIONS:
+                continue
+            if now - path.stat().st_mtime >= STABLE_SECONDS:
+                ready.append(path)
     return ready
 
 
@@ -117,6 +138,7 @@ def process_video_file(path: Path, settings: Settings | None = None, steps=None)
     result = PipelineResult(path.name, None)
     try:
         series_name, from_file = _series_name_for(path)
+        account_key = account_key_for_inbox_file(path, settings)
         stored = _move(path, settings.data_dir / "originals")  # original is kept, never deleted
         mode = ProcessingMode(settings.autopilot_clip_mode)
         result.video_id = ingest_video(stored, mode=mode, copy=False, settings=settings).video_id
@@ -126,6 +148,11 @@ def process_video_file(path: Path, settings: Settings | None = None, steps=None)
             if from_file
             else f"Series name set to '{series_name}' (rename it in the dashboard)."
         )
+        if account_key:
+            from autoreel.publish.account import set_video_account
+
+            account = set_video_account(result.video_id, account_key, settings)
+            name_note += f" Account: {account.name} (@{account.username})."
         # Remember it: if Autopilot is stopped half-way, it continues after the restart.
         _set_pending(settings, result.video_id, {"file": path.name, "note": name_note})
     except Exception as exc:
@@ -146,7 +173,12 @@ def continue_video(
     steps = steps or {}
     result = PipelineResult(file_name, video_id)
     try:
-        steps.get("transcribe", transcribe_video)(video_id)
+        if "transcribe" in steps:
+            steps["transcribe"](video_id)
+        else:
+            from autoreel.publish.account import speech_language
+
+            transcribe_video(video_id, language=speech_language(video_id, settings))
         subtitle_note = ""
         try:
             detection = steps.get("detect", detect_and_save)(video_id)

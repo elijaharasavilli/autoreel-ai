@@ -43,9 +43,17 @@ def _last_collected(post_id: str) -> datetime | None:
         return as_utc(row.collected_at) if row else None
 
 
-def collect_metrics(client, force: bool = False, settings: Settings | None = None) -> CollectResult:
-    """Fetch numbers for every published Reel (at most once per interval unless forced)."""
+def collect_metrics(
+    client, force: bool = False, settings: Settings | None = None, account_key: str | None = None
+) -> CollectResult:
+    """Fetch numbers for every published Reel (of one account, if given), at most once per
+    interval unless forced. Each account's Reels need that account's token."""
     settings = settings or get_settings()
+    keys = {}
+    if account_key is not None:
+        from autoreel.publish.account import post_account_keys
+
+        keys = post_account_keys(settings)
     interval = timedelta(hours=settings.analytics_interval_hours)
     now = datetime.now(UTC)
     with session_scope() as session:
@@ -56,6 +64,7 @@ def collect_metrics(client, force: bool = False, settings: Settings | None = Non
                 ScheduledPost.status == PostStatus.PUBLISHED, ScheduledPost.media_id.isnot(None)
             )
             .all()
+            if account_key is None or keys.get(p.video_id, account_key) == account_key
         ]
 
     collected, skipped, failed = 0, 0, []

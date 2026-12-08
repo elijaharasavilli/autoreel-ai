@@ -27,8 +27,23 @@ FONT_CANDIDATES = [
 ]
 
 
-def load_font(size: int) -> ImageFont.ImageFont:
-    for name in FONT_CANDIDATES:
+# Fonts with Telugu and Devanagari letters (Windows has Nirmala UI built in)
+INDIC_FONT_CANDIDATES = [
+    "C:/Windows/Fonts/NirmalaB.ttf",
+    "NirmalaB.ttf",
+    "C:/Windows/Fonts/Nirmala.ttf",
+    "/usr/share/fonts/truetype/noto/NotoSansTelugu-Bold.ttf",
+    "/usr/share/fonts/truetype/noto/NotoSansDevanagari-Bold.ttf",
+]
+
+
+def needs_indic_font(text: str) -> bool:
+    return any("\u0900" <= ch <= "\u0d7f" for ch in text)  # Devanagari ... Malayalam blocks
+
+
+def load_font(size: int, text: str = "") -> ImageFont.ImageFont:
+    names = (INDIC_FONT_CANDIDATES if needs_indic_font(text) else []) + FONT_CANDIDATES
+    for name in names:
         try:
             return ImageFont.truetype(name, size)
         except OSError:
@@ -124,11 +139,11 @@ def draw_cover(
     draw = ImageDraw.Draw(image)
     margin = int(width * 0.08)
     size = int(height * 0.066)
-    font = load_font(size)
+    font = load_font(size, text)
     lines = wrap_text(draw, text.upper(), font, width - 2 * margin)
     while len(lines) > 3 and size > int(height * 0.035):  # shrink long names
         size = int(size * 0.88)
-        font = load_font(size)
+        font = load_font(size, text)
         lines = wrap_text(draw, text.upper(), font, width - 2 * margin)
     lines = lines[:3]
     line_h = int(size * 1.15)

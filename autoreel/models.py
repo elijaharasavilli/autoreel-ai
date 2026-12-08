@@ -356,3 +356,32 @@ class PostedComment(Base):
     on_media_id: Mapped[str] = mapped_column(String(64))
     comment_id: Mapped[str] = mapped_column(String(64))
     created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utcnow)
+
+
+class VideoAccount(Base):
+    """Which Instagram account a video (and all its parts) is posted to."""
+
+    __tablename__ = "video_accounts"
+
+    video_id: Mapped[str] = mapped_column(
+        ForeignKey("videos.id", ondelete="CASCADE"), primary_key=True
+    )
+    account_key: Mapped[str] = mapped_column(String(32))
+
+
+class RelayJob(Base):
+    """A post handed over to the cloud server, which posts it even when this laptop is off."""
+
+    __tablename__ = "relay_jobs"
+
+    post_id: Mapped[str] = mapped_column(
+        ForeignKey("scheduled_posts.id", ondelete="CASCADE"), primary_key=True
+    )
+    job_id: Mapped[str] = mapped_column(String(40))
+    revision: Mapped[int] = mapped_column(default=0)
+    sent_scheduled_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    sent_state: Mapped[str] = mapped_column(String(16), default="active")  # active, cancelled
+    sent_hash: Mapped[str] = mapped_column(String(64), default="")
+    remote_status: Mapped[str] = mapped_column(String(16), default="sent")
+    remote_message: Mapped[str | None] = mapped_column(Text)
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utcnow, onupdate=utcnow)

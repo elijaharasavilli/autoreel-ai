@@ -79,6 +79,13 @@ class Settings(BaseSettings):
     weekly_report_time: str = "20:00"
     telegram_bot_token: str = ""  # from @BotFather; keep secret like the Instagram token
 
+    # Cloud server (optional): posts even when this laptop is asleep or off
+    relay_host: str = ""  # e.g. ubuntu@140.238.10.20 ; empty = no cloud server
+    relay_ssh_key: str = ""  # path to the server's private key file
+    relay_dir: str = "autoreel-relay"  # folder on the server (in its home folder)
+    relay_handover_hours: float = 72.0  # send parts due within this many hours
+    relay_check_minutes: float = 5.0  # how often to send new parts and read results
+
     @property
     def inbox_dir(self) -> Path:
         return self.data_dir / "inbox"

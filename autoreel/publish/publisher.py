@@ -187,21 +187,26 @@ def waiting_for_part(post_id: str) -> str | None:
         return f"Waiting for Part {first} to be posted first"
 
 
+def part_out_message(video_id: str, part_number: int) -> str:
+    """'Sand Falling • Part 4 is out now!' in the account's language, with its @handle."""
+    from autoreel.captions.locale import part_out
+    from autoreel.publish.account import account_for_video
+
+    series = get_series(video_id)
+    account = account_for_video(video_id)
+    name = f"{series.name} \u2022 " if series else ""
+    handle = f" @{account.username}" if account and account.username else ""
+    tag = f" #{series.hashtag}" if series else ""
+    language = account.writes_in if account else "en"
+    return part_out(language, name, part_number, handle, tag)
+
+
 def _comment_on_previous_part(client, post_id: str, clip_id: str) -> str | None:
     """On Part N-1: 'Sand Falling • Part N is out now!'"""
     previous, clip = previous_part_post(clip_id)
     if previous is None or clip is None or not previous.media_id:
         return None
-    series = get_series(clip.video_id)
-    from autoreel.publish.account import load_account
-
-    account = load_account()
-    name = f"{series.name} \u2022 " if series else ""
-    handle = f" @{account.username}" if account and account.username else ""
-    tag = f" #{series.hashtag}" if series else ""
-    message = (
-        f"{name}Part {clip.part_number} is out now! \U0001f449 Watch it on our profile{handle}{tag}"
-    )
+    message = part_out_message(clip.video_id, clip.part_number)
     try:
         comment_id = client.comment(previous.media_id, message)
         status, error, note = "posted", None, f"comment on Part {clip.part_number - 1}: posted"
@@ -272,6 +277,11 @@ def publish_post(
         title = post.title if post else ""
         if not claimed:
             return PublishResult(post_id, title, "skipped", "already being handled")
+        from autoreel.relay.handover import is_on_server
+
+        if is_on_server(session, post_id):  # the cloud server posts this one
+            session.rollback()
+            return PublishResult(post_id, title, "skipped", "the cloud server posts this one")
         session.refresh(post)
         clip_id, path, attempts = post.clip_id, Path(post.video_path), post.attempts - 1
 
@@ -365,8 +375,20 @@ def publish_post(
         return PublishResult(post_id, title, "failed", message)
 
 
-def due_posts(now: datetime | None = None) -> list[str]:
+def due_posts(now: datetime | None = None, account_key: str | None = None) -> list[str]:
+    """Posts whose time has come (only one account's, if given).
+
+    Posts handed over to the cloud server are left to it.
+    """
     now = now or datetime.now(UTC)
+    keys = {}
+    if account_key is not None:
+        from autoreel.publish.account import post_account_keys
+
+        keys = post_account_keys()
+    from autoreel.relay.handover import posts_on_server
+
+    on_server = posts_on_server()
     with session_scope() as session:
         return [
             p.id
@@ -374,6 +396,8 @@ def due_posts(now: datetime | None = None) -> list[str]:
             .filter(ScheduledPost.status == PostStatus.SCHEDULED, ScheduledPost.scheduled_at <= now)
             .order_by(ScheduledPost.scheduled_at)
             .all()
+            if p.id not in on_server
+            and (account_key is None or keys.get(p.video_id, account_key) == account_key)
         ]
 
 
@@ -401,12 +425,13 @@ def run_due(
     ig_id: str,
     url_provider: Callable = public_urls_for,
     on_start: Callable[[str], None] | None = None,
+    account_key: str | None = None,
     **kwargs,
 ) -> list[PublishResult]:
-    """Publish every post whose time has come, one at a time."""
+    """Publish every post whose time has come (of one account, if given), one at a time."""
     recover_stale()
     results = []
-    for pid in due_posts():
+    for pid in due_posts(account_key=account_key):
         reason = waiting_for_part(pid)
         if reason:  # keep it in the queue; it goes out right after the earlier part
             _update(pid, last_error=reason)

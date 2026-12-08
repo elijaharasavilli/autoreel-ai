@@ -77,11 +77,17 @@ def generate_captions(
             total_parts = len(all_parts)
             summaries = {c.part_number: c.summary for c in all_parts if c.part_number}
     series = get_series(video_id)
+    from autoreel.captions.locale import follow_next, the_end
+    from autoreel.publish.account import account_for_video, list_accounts
+
+    account = account_for_video(video_id, settings)
+    language = account.writes_in if account else "en"
     guidance = ""
     if settings.learn_from_analytics and client is not None:
         from autoreel.analytics.learning import caption_guidance
 
-        guidance = caption_guidance()
+        many = len(list_accounts(settings)) > 1
+        guidance = caption_guidance(account.key if account and many else None)
         if guidance:
             status("Using lessons from your best Reels")
 
@@ -100,11 +106,7 @@ def generate_captions(
         if in_series:
             label = f"{series.name} \u2022 Part {clip.part_number}"
             is_last = clip.part_number >= total_parts
-            cta = (
-                "The end! Follow for the next story \U0001f514"
-                if is_last
-                else f"Follow for Part {clip.part_number + 1} \U0001f514"
-            )
+            cta = the_end(language) if is_last else follow_next(language, clip.part_number + 1)
         else:
             label = _episode_label(clip, total_parts, settings)
             cta = settings.caption_call_to_action
@@ -123,6 +125,7 @@ def generate_captions(
                 if in_series
                 else "",
                 guidance=guidance,
+                language=language,
             ),
             llm=client,
             cta=cta,

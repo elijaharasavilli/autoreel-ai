@@ -31,11 +31,19 @@ class Lessons:
         return self.based_on >= MIN_POSTS
 
 
-def performance_table() -> pd.DataFrame:
+def performance_table(account_key: str | None = None) -> pd.DataFrame:
+    """Numbers of every published Reel (of one account, if given)."""
+    keys = {}
+    if account_key:
+        from autoreel.publish.account import post_account_keys
+
+        keys = post_account_keys()
     rows = []
     with session_scope() as session:
         posts = session.query(ScheduledPost).filter_by(status=PostStatus.PUBLISHED).all()
         for post in posts:
+            if account_key and keys.get(post.video_id) != account_key:
+                continue
             snap = (
                 session.query(PostMetrics)
                 .filter_by(post_id=post.id)
@@ -88,8 +96,9 @@ def _compare(table: pd.DataFrame, column: str, metric: str, yes: str, no: str) -
     return f"{better} got {ratio:.1f}x more {metric.replace('_', ' ')} (median)"
 
 
-def learn() -> Lessons:
-    table = performance_table()
+def learn(account_key: str | None = None) -> Lessons:
+    """Each account learns from its own Reels (a Telugu audience is not a Hindi one)."""
+    table = performance_table(account_key)
     lessons = Lessons(based_on=len(table))
     if not lessons.ready:
         return lessons
@@ -124,9 +133,9 @@ def learn() -> Lessons:
     return lessons
 
 
-def caption_guidance() -> str:
+def caption_guidance(account_key: str | None = None) -> str:
     """Text added to the caption prompt. Empty until there is enough data."""
-    lessons = learn()
+    lessons = learn(account_key)
     if not lessons.ready:
         return ""
     parts = [f"What worked best on this account (from {lessons.based_on} Reels):"]

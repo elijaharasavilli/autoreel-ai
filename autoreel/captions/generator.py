@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 
 from pydantic import BaseModel, ValidationError
 
+from autoreel.captions.locale import LANGUAGE_TAGS, language_instruction
 from autoreel.llm.ollama import LLMError
 from autoreel.planning.embeddings import STOPWORDS, _stem, keywords, tokenize
 
@@ -224,6 +225,7 @@ class ClipText:
     part_number: int | None = None
     previous_summary: str = ""
     guidance: str = ""  # lessons learned from your own analytics
+    language: str = "en"  # language to write the caption in: en, te or hi
 
 
 @dataclass
@@ -293,7 +295,8 @@ def clean_hashtags(
     content = set(tokenize(source))  # stemmed content words of the clip
     known = content | STOPWORDS | GENRE_WORDS | {_stem(w) for w in GENRE_WORDS}
     known |= {w.lower() for w in re.findall(r"\w+", source)}
-    category_tags = set(CATEGORY_TAGS.get(category, []))
+    language_tags = LANGUAGE_TAGS.get(clip.language, [])
+    category_tags = set(CATEGORY_TAGS.get(category, [])) | set(language_tags)
     kept, removed, seen = [], [], set()
     for item in raw:
         tag = normalize_hashtag(item)
@@ -314,7 +317,7 @@ def clean_hashtags(
 
     # Top up: genre tags first, then strong words the clip repeats (no filler).
     counts = Counter(w for w in keywords(clip.transcript) if len(w) >= 4 and w not in FILLER_WORDS)
-    extras = list(CATEGORY_TAGS.get(category, []))
+    extras = list(language_tags) + list(CATEGORY_TAGS.get(category, []))
     extras += [w for w, n in counts.most_common(10) if n >= 2]
     extras += [w for w, n in counts.most_common(10) if n < 2]
     for word in extras:
@@ -411,7 +414,8 @@ def generate_post(clip: ClipText, llm=None, cta: str = "", limit: int = 8) -> Po
     if llm is None:
         return fallback_draft(clip, cta, limit)
     try:
-        raw = llm.chat_json(SYSTEM_PROMPT, build_prompt(clip), SCHEMA)
+        system = f"{SYSTEM_PROMPT} {language_instruction(clip.language)}"
+        raw = llm.chat_json(system, build_prompt(clip), SCHEMA)
         draft = LLMCaption.model_validate(raw)
     except (LLMError, ValidationError) as exc:
         log.warning("Caption generation failed, using rules: %s", exc)

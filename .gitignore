@@ -15,3 +15,5 @@ data/
 *.mkv
 *.avi
 *.webm
+
+autoreel.egg-info/

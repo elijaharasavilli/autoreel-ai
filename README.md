@@ -3,6 +3,46 @@
 Turn long videos into script-aware short clips, then publish to Instagram and track analytics.
 Runs fully locally and free: Python, FFmpeg, faster-whisper and Ollama.
 
+## Why I built it
+Cutting one long video into a Reel series by hand took hours: find good cut points, add subtitles, write captions, make covers and post each part on time. Doing that for three channels in three languages (English, Telugu, Hindi) was not realistic. AutoReel AI does all of it: drop a video in a folder and the parts post themselves, each ending on a cliffhanger.
+
+## Architecture
+```mermaid
+flowchart LR
+  subgraph Frontend
+    D[Streamlit dashboard]
+    TG[Telegram bot]
+  end
+  subgraph Pipeline [AI and media pipeline]
+    I[Video inbox<br/>3 language folders] --> W[Transcribe<br/>faster-whisper]
+    W --> P[Plan cuts<br/>suspense score + DP]
+    P --> C[Captions<br/>Ollama LLM, JSON]
+    C --> R[Render<br/>FFmpeg + Pillow covers]
+  end
+  subgraph Backend
+    A[Autopilot service<br/>threads, locks]
+    DB[(SQLite<br/>SQLAlchemy)]
+  end
+  R --> A
+  D <--> DB
+  TG <--> A
+  A <--> DB
+  A --> IG[Instagram Graph API<br/>3 accounts]
+  A --> CR[Cloud relay<br/>Linux, SSH, systemd] --> IG
+  IG --> AN[Analytics<br/>pandas] -.feedback.-> C
+```
+
+| Layer | What I used |
+|---|---|
+| Frontend | Streamlit dashboard (laptop or phone over Wi-Fi), Telegram bot (/status, /postnow, /pause) |
+| Backend | Python CLI + Autopilot service (threads, PID locks, idempotent claims), SQLite + SQLAlchemy, pydantic-settings, Windows Task Scheduler |
+| AI and media | faster-whisper (speech to text), suspense scoring + dynamic programming (cut planning), Ollama local LLM with JSON schema (captions in 3 languages), FFmpeg + ASS subtitles, Pillow covers |
+| Integrations | Instagram Graph API (Reels, Stories, comments, insights), Cloudflare tunnel, Telegram Bot API |
+| Cloud | Stdlib-only relay server on Linux (SSH/SCP, systemd) so posting continues while the laptop sleeps |
+| Quality | pytest test suite, ruff, Git |
+
+**Skills:** Python, system design, AI integration (speech to text, LLM prompting with JSON), algorithms (dynamic programming), video processing, REST APIs and OAuth tokens, concurrency and locking, SQL databases, testing, Linux/SSH/systemd, debugging, multilingual text (Telugu, Hindi).
+
 ## Status
 - [x] Phase 1: project setup, config, database, logging, environment check
 - [x] Phase 2: video ingest, FFprobe validation, audio extraction
@@ -13,6 +53,8 @@ Runs fully locally and free: Python, FFmpeg, faster-whisper and Ollama.
 - [x] Phase 7: grounded Instagram captions, hashtag filtering, review flags, editable post text
 - [x] Phase 8: scheduled Instagram publishing (queue, worker, retries, duplicate protection, temporary public link)
 - [x] Phase 9: Instagram insights collection, analytics dashboard, evidence-based suggestions
+- [x] Several Instagram accounts (English, Telugu, Hindi): own language, times and limits (docs/ACCOUNTS.md)
+- [x] Cloud server: posts while the laptop sleeps or is off (docs/CLOUD_SETUP.md)
 - [x] Telegram /delete + /confirm: take a Reel off Instagram, keep it as a draft, /postdraft to repost
 - [x] Telegram /postnow: post the next part right away (others keep their times)
 - [x] Interrupted videos continue automatically after a restart; one job per video
@@ -74,6 +116,9 @@ python -m autoreel.cli cleanup                               # delete old posted
 python -m autoreel.cli repost <post_id>                      # post again a deleted Reel
 python -m autoreel.cli post-next [series word]               # post the next part soon
 python -m autoreel.cli telegram-test                         # check Telegram
+python -m autoreel.cli accounts                              # your Instagram accounts
+python -m autoreel.cli account-add telugu --ig-id ID --language te
+python -m autoreel.cli relay-setup / relay-sync / relay-status   # cloud server
 python -m autoreel.cli delete-video <video_id>               # free space (stats kept)
 python -m autoreel.cli telegram-setup                        # connect your Telegram bot
 python -m autoreel.cli weekly-report                         # weekly summary now

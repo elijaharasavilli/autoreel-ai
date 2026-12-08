@@ -27,7 +27,7 @@ from autoreel.automation.state import heartbeat, is_paused, load_state, update_s
 from autoreel.automation.telegram import Notifier, TelegramBot, TelegramError, saved_chat_id
 from autoreel.automation.weekly import build_weekly_text, save_weekly_report
 from autoreel.config import Settings, get_settings
-from autoreel.publish.account import get_client, load_account
+from autoreel.publish.account import get_client, list_accounts
 from autoreel.publish.instagram import InstagramError
 from autoreel.publish.maintenance import cleanup_posted, render_upcoming
 from autoreel.publish.publisher import run_due
@@ -71,15 +71,24 @@ def weekly_report_due(now_local: datetime, last_sent: str | None, settings: Sett
 
 def status_text(settings: Settings) -> str:
     state = load_state(settings)
-    account = load_account(settings)
+    accounts = list_accounts(settings)
     waiting = list_queue(include_done=False)
     lines = [
         "AutoReel status",
         "Autopilot: " + ("PAUSED" if state.get("paused") else "running"),
-        "Instagram: " + (f"@{account.username}" if account else "not connected"),
-        "Mode: " + settings.autopilot_mode,
-        f"Posts waiting: {len(waiting)}",
     ]
+    if len(accounts) > 1:
+        from autoreel.publish.account import post_account_keys
+
+        keys = post_account_keys(settings)
+        lines.append("Instagram accounts:")
+        for account in accounts:
+            count = sum(keys.get(p.video_id) == account.key for p in waiting)
+            lines.append(f"- {account.name}: @{account.username}, {count} waiting")
+    else:
+        account = accounts[0] if accounts else None
+        lines.append("Instagram: " + (f"@{account.username}" if account else "not connected"))
+    lines += ["Mode: " + settings.autopilot_mode, f"Posts waiting: {len(waiting)}"]
     if waiting:
         nxt = waiting[0]
         lines.append(f"Next: {as_local(nxt.scheduled_at):%a %d %b %H:%M} - {nxt.title}")
@@ -87,8 +96,13 @@ def status_text(settings: Settings) -> str:
 
     telegram_ok = telegram_check(settings, send_test=False)[0]
     lines.append(f"Telegram: {'connected' if telegram_ok else 'NOT working (run telegram-test)'}")
-    inbox = list(settings.inbox_dir.glob("*")) if settings.inbox_dir.exists() else []
+    inbox = list(settings.inbox_dir.rglob("*")) if settings.inbox_dir.exists() else []
     lines.append(f"Videos in inbox: {len([p for p in inbox if p.is_file()])}")
+    from autoreel.relay.handover import relay_status_line
+
+    cloud = relay_status_line(settings)
+    if cloud:
+        lines.append(cloud)
     return "\n".join(lines)
 
 
@@ -96,8 +110,16 @@ def queue_text() -> str:
     waiting = list_queue(include_done=False)
     if not waiting:
         return "Nothing scheduled."
+    accounts = list_accounts()
+    names = {}
+    if len(accounts) > 1:
+        from autoreel.publish.account import post_account_keys
+
+        labels = {a.key: a.name for a in accounts}
+        names = {vid: f"[{labels.get(k, k)}] " for vid, k in post_account_keys().items()}
     return "Coming up:\n" + "\n".join(
-        f"- {as_local(p.scheduled_at):%a %d %b %H:%M}  {p.title}" for p in waiting[:15]
+        f"- {as_local(p.scheduled_at):%a %d %b %H:%M}  {names.get(p.video_id, '')}{p.title}"
+        for p in waiting[:15]
     )
 
 
@@ -116,11 +138,16 @@ def stats_text() -> str:
 def handle_command(text: str, settings: Settings) -> str:
     command = text.strip().split()[0].split("@")[0].lower() if text.strip() else ""
     if command == "/pause":
+        from autoreel.relay.handover import push_pause_state
+
         update_state(settings, paused=True)
-        return "Paused. Nothing will be posted or processed until /resume."
+        note = push_pause_state(settings)
+        return "Paused. Nothing will be posted or processed until /resume." + note
     if command == "/resume":
+        from autoreel.relay.handover import push_pause_state
+
         update_state(settings, paused=False)
-        return "Running again."
+        return "Running again." + push_pause_state(settings)
     if command == "/status":
         return status_text(settings)
     if command == "/queue":
@@ -176,33 +203,35 @@ class Autopilot:
 
     # --------------------------------------------------------------- light jobs
     def publish_due(self) -> None:
-        if load_account(self.settings) is None:
-            return
-        try:
-            client, account = get_client(self.settings)
-        except InstagramError as exc:
-            self.print(f"[WAIT] {exc}")
-            return
+        accounts = list_accounts(self.settings)
+        many = len(accounts) > 1
+        for account in accounts:  # every account posts with its own token and times
+            tag = f"[{account.name}] " if many else ""
+            try:
+                client, account = get_client(self.settings, account=account)
+            except InstagramError as exc:
+                self.print(f"[WAIT] {tag}{exc}")
+                continue
 
-        def starting(title: str) -> None:
-            self.notify.send(f"Publishing now: {title} (takes 1-5 minutes)")
+            def starting(title: str, tag: str = tag) -> None:
+                self.notify.send(f"{tag}Publishing now: {title} (takes 1-5 minutes)")
 
-        for r in run_due(client, account.user_id, on_start=starting):
-            if r.status == "published":
-                story = f"\nStory: {r.story}" if r.story else ""
-                if r.comment:
-                    story += f"\nComment: {r.comment}"
-                self.print(f"[POSTED] {r.title} {r.permalink or ''}{story}")
-                self.notify.send(f"Posted: {r.title}\n{r.permalink or ''}{story}")
-            elif r.status == "failed":
-                self.print(f"[FAILED] {r.title}: {r.message}")
-                self.notify.send(f"Could not post: {r.title}\n{r.message[:300]}")
-        try:
-            stats = collect_metrics(client, settings=self.settings)
-            if stats.collected:
-                self.print(f"[STATS] updated {stats.collected} Reel(s)")
-        except InstagramError as exc:
-            self.print(f"[STATS] skipped: {exc}")
+            for r in run_due(client, account.user_id, on_start=starting, account_key=account.key):
+                if r.status == "published":
+                    story = f"\nStory: {r.story}" if r.story else ""
+                    if r.comment:
+                        story += f"\nComment: {r.comment}"
+                    self.print(f"[POSTED] {tag}{r.title} {r.permalink or ''}{story}")
+                    self.notify.send(f"{tag}Posted: {r.title}\n{r.permalink or ''}{story}")
+                elif r.status == "failed":
+                    self.print(f"[FAILED] {tag}{r.title}: {r.message}")
+                    self.notify.send(f"{tag}Could not post: {r.title}\n{r.message[:300]}")
+            try:
+                stats = collect_metrics(client, settings=self.settings, account_key=account.key)
+                if stats.collected:
+                    self.print(f"[STATS] {tag}updated {stats.collected} Reel(s)")
+            except InstagramError as exc:
+                self.print(f"[STATS] {tag}skipped: {exc}")
 
     def weekly_report(self) -> None:
         now_local = datetime.now().astimezone()
@@ -298,11 +327,49 @@ class Autopilot:
                 )
                 self.notify.send(f"Series finished: deleted its full video to free {mb:.0f} MB.")
 
+    # --------------------------------------------------------------- cloud server
+    def relay_round(self) -> None:
+        """Send parts due soon to the cloud server and read back what it posted."""
+        from autoreel.relay.handover import handover, sync_results
+
+        synced = sync_results(self.settings)
+        for title in synced.published:
+            self.print(f"[CLOUD] posted by the server: {title}")
+        sent = handover(self.settings)
+        if sent.sent or sent.updated or sent.cancelled:
+            self.print(
+                f"[CLOUD] sent {len(sent.sent)}, updated {len(sent.updated)}, "
+                f"cancelled {len(sent.cancelled)}"
+            )
+        if sent.errors:
+            self.print(f"[CLOUD] problem: {sent.errors[0]}")
+            last = load_state(self.settings).get("relay_warned")
+            today = datetime.now().astimezone().date().isoformat()
+            if last != today:  # at most one warning a day
+                update_state(self.settings, relay_warned=today)
+                self.notify.send(
+                    f"Cloud server problem (posts stay on the laptop): {sent.errors[0][:300]}"
+                )
+
+    def relay_loop(self) -> None:
+        while not self.stop_event.is_set():
+            if not is_paused(self.settings):
+                try:
+                    self.relay_round()
+                except Exception as exc:  # internet down, server off...: try again later
+                    log.warning("Cloud round failed: %s", exc)
+                    self.print(f"[CLOUD] could not reach the server: {exc}")
+            self.stop_event.wait(max(self.settings.relay_check_minutes, 1) * 60)
+
     def run(self) -> None:
         self.print("Autopilot started.")
         self.notify.send("AutoReel Autopilot started. Send /help for commands.")
         inbox = threading.Thread(target=self.inbox_loop, daemon=True)
         inbox.start()
+        from autoreel.relay.handover import relay_enabled
+
+        if relay_enabled(self.settings):
+            threading.Thread(target=self.relay_loop, daemon=True).start()
         try:
             self.light_loop()
         finally:

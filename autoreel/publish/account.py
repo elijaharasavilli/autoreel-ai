@@ -1,18 +1,28 @@
-"""Connect an Instagram account and keep its access token working.
+"""Instagram accounts: one or many (for example English, Telugu and Hindi channels).
 
-The token is saved in data/secrets/instagram.json (data/ is never committed).
-- Unified login system-user tokens never expire.
+Every account is saved in data/secrets/accounts.json (data/ is never committed):
+its Instagram ID, token, language and its own posting times. Each video belongs
+to one account; videos without one use the default account.
+
+- Unified login system-user tokens never expire, and one token can post to every
+  Instagram account in the same Meta business portfolio.
 - Instagram-login tokens last 60 days; we refresh them automatically.
+
+The older single-account file (data/secrets/instagram.json) is moved over
+automatically the first time, as the "english" account.
 """
 
 import json
-from dataclasses import dataclass
+import re
+from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime, timedelta
 
 from autoreel.config import Settings, get_settings
 from autoreel.publish.instagram import InstagramClient, InstagramError
 
 REFRESH_AFTER = timedelta(days=7)
+LANGUAGES = {"en": "English", "te": "Telugu", "hi": "Hindi"}
+KEY_PATTERN = re.compile(r"^[a-z][a-z0-9_-]{0,23}$")
 
 
 @dataclass
@@ -22,41 +32,132 @@ class Account:
     access_token: str
     saved_at: datetime
     host: str = "graph.facebook.com"
+    key: str = "english"  # short name: also the inbox folder (data/inbox/<key>)
+    label: str = ""  # shown in messages, e.g. "Telugu"
+    language: str = "en"  # spoken language of the videos: en, te or hi
+    caption_language: str = ""  # language of captions; "" = same as the videos
+    publish_times: str = ""  # "" = AUTOREEL_PUBLISH_TIMES from .env
+    max_per_day: int = 0  # 0 = AUTOREEL_PUBLISH_MAX_PER_DAY
+    per_series_per_day: int = 0  # 0 = AUTOREEL_PUBLISH_PER_SERIES_PER_DAY
+    extra: dict = field(default_factory=dict)
+
+    @property
+    def name(self) -> str:
+        return self.label or self.key.title()
+
+    @property
+    def writes_in(self) -> str:
+        return self.caption_language or self.language
+
+    def times(self, settings: Settings) -> str:
+        return self.publish_times or settings.publish_times
+
+    def daily_max(self, settings: Settings) -> int:
+        return self.max_per_day or settings.publish_max_per_day
+
+    def series_daily_max(self, settings: Settings) -> int:
+        return self.per_series_per_day or settings.publish_per_series_per_day
 
 
-def _store(settings: Settings):
+def _registry_path(settings: Settings):
     settings.secrets_dir.mkdir(parents=True, exist_ok=True)
+    return settings.secrets_dir / "accounts.json"
+
+
+def _legacy_path(settings: Settings):
     return settings.secrets_dir / "instagram.json"
 
 
-def save_account(account: Account, settings: Settings | None = None) -> None:
-    path = _store(settings or get_settings())
-    path.write_text(
-        json.dumps(
-            {
-                "user_id": account.user_id,
-                "username": account.username,
-                "access_token": account.access_token,
-                "saved_at": account.saved_at.isoformat(),
-                "host": account.host,
-            }
-        ),
-        encoding="utf-8",
-    )
+def _to_dict(account: Account) -> dict:
+    data = asdict(account)
+    data["saved_at"] = account.saved_at.isoformat()
+    return data
+
+
+def _from_dict(data: dict) -> Account:
+    data = dict(data)
+    data["saved_at"] = datetime.fromisoformat(data["saved_at"])
+    known = Account.__dataclass_fields__
+    return Account(**{k: v for k, v in data.items() if k in known})
+
+
+def _read(settings: Settings) -> dict:
+    path = _registry_path(settings)
+    if path.exists():
+        return json.loads(path.read_text(encoding="utf-8"))
+    legacy = _legacy_path(settings)
+    if legacy.exists():  # move the old single account over, once
+        old = json.loads(legacy.read_text(encoding="utf-8"))
+        account = Account(
+            str(old["user_id"]),
+            old.get("username", ""),
+            old["access_token"],
+            datetime.fromisoformat(old["saved_at"]),
+            old.get("host", "graph.instagram.com"),
+            key="english",
+            label="English",
+            language="en",
+        )
+        data = {"default": account.key, "accounts": [_to_dict(account)]}
+        _write(data, settings)
+        return data
+    return {"default": "", "accounts": []}
+
+
+def _write(data: dict, settings: Settings) -> None:
+    path = _registry_path(settings)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    tmp.replace(path)
+
+
+def list_accounts(settings: Settings | None = None) -> list[Account]:
+    """Every connected account, the default one first."""
+    data = _read(settings or get_settings())
+    accounts = [_from_dict(a) for a in data.get("accounts", [])]
+    default = data.get("default")
+    return sorted(accounts, key=lambda a: a.key != default)
+
+
+def get_account(key: str, settings: Settings | None = None) -> Account | None:
+    key = (key or "").strip().lower()
+    return next((a for a in list_accounts(settings) if a.key == key), None)
+
+
+def default_account(settings: Settings | None = None) -> Account | None:
+    accounts = list_accounts(settings)
+    return accounts[0] if accounts else None
+
+
+def save_account(account: Account, settings: Settings | None = None, make_default=False) -> None:
+    """Add or update one account (matched by key)."""
+    settings = settings or get_settings()
+    if not KEY_PATTERN.match(account.key):
+        raise InstagramError(
+            f"'{account.key}' can't be an account name: use small letters, e.g. telugu"
+        )
+    if account.language not in LANGUAGES:
+        raise InstagramError(f"Language must be one of: {', '.join(LANGUAGES)}")
+    data = _read(settings)
+    others = [a for a in data.get("accounts", []) if a.get("key") != account.key]
+    data["accounts"] = [*others, _to_dict(account)]
+    if make_default or not data.get("default"):
+        data["default"] = account.key
+    _write(data, settings)
+
+
+def remove_account(key: str, settings: Settings | None = None) -> None:
+    settings = settings or get_settings()
+    data = _read(settings)
+    data["accounts"] = [a for a in data.get("accounts", []) if a.get("key") != key]
+    if data.get("default") == key:
+        data["default"] = data["accounts"][0]["key"] if data["accounts"] else ""
+    _write(data, settings)
 
 
 def load_account(settings: Settings | None = None) -> Account | None:
-    path = _store(settings or get_settings())
-    if not path.exists():
-        return None
-    data = json.loads(path.read_text(encoding="utf-8"))
-    return Account(
-        data["user_id"],
-        data["username"],
-        data["access_token"],
-        datetime.fromisoformat(data["saved_at"]),
-        data.get("host", "graph.instagram.com"),
-    )
+    """The default account (kept for older code and the single-account setup)."""
+    return default_account(settings)
 
 
 def _make_client(client_cls, token: str, settings: Settings, host: str):
@@ -68,11 +169,22 @@ def connect(
     account_id: str | None = None,
     settings: Settings | None = None,
     client_cls=InstagramClient,
+    key: str | None = None,
+    label: str = "",
+    language: str = "en",
+    **options,
 ) -> Account:
-    """Check the token with Instagram and remember the account."""
+    """Check the token with Instagram and remember the account.
+
+    Without `key` this (re)connects the default account, as before.
+    """
     settings = settings or get_settings()
-    token = (token or settings.instagram_access_token).strip()
-    account_id = (account_id or settings.instagram_account_id).strip()
+    existing = get_account(key, settings) if key else default_account(settings)
+    token = (token or (existing.access_token if existing and key else "") or "").strip()
+    token = token or settings.instagram_access_token.strip()
+    account_id = (account_id or "").strip()
+    if not account_id and not key:
+        account_id = settings.instagram_account_id.strip()
     host = settings.instagram_api_host
     if not token:
         raise InstagramError(
@@ -90,21 +202,46 @@ def connect(
         found = client.find_instagram_accounts()
         if len(found) != 1:
             raise InstagramError(
-                "Could not find your Instagram account ID automatically. Add "
-                "AUTOREEL_INSTAGRAM_ACCOUNT_ID to .env (Meta Business settings -> "
-                "Accounts -> Instagram accounts shows the ID)."
+                "Could not find the Instagram account ID automatically. Add "
+                "AUTOREEL_INSTAGRAM_ACCOUNT_ID to .env, or give it with --ig-id "
+                "(Meta Business settings -> Accounts -> Instagram accounts shows the ID)."
             )
         user_id, username = str(found[0]["id"]), found[0].get("username", "")
 
-    account = Account(user_id, username, token, datetime.now(UTC), host)
-    save_account(account, settings)
-    return account
+    if existing and (key is None or existing.key == key):
+        base = existing
+    else:
+        base = Account(
+            user_id,
+            username,
+            token,
+            datetime.now(UTC),
+            host,
+            key=key or "english",
+            label=label,
+            language=language,
+        )
+    base.user_id, base.username, base.access_token = user_id, username, token
+    base.saved_at, base.host = datetime.now(UTC), host
+    if key:
+        base.label = label or base.label
+        base.language = language or base.language
+    for name, value in options.items():
+        if value not in (None, "") and hasattr(base, name):
+            setattr(base, name, value)
+    save_account(base, settings)
+    return base
 
 
-def get_client(settings: Settings | None = None, client_cls=InstagramClient):
-    """Client for the saved account, refreshing the token when it is a week old."""
+def get_client(
+    settings: Settings | None = None, client_cls=InstagramClient, account: Account | None = None
+):
+    """Client for an account (the default one if none is given).
+
+    Instagram-login tokens are refreshed when they are a week old.
+    """
     settings = settings or get_settings()
-    account = load_account(settings)
+    account = account or default_account(settings)
     if account is None:
         raise InstagramError("Instagram is not connected. Run: python -m autoreel.cli ig-connect")
     client = _make_client(client_cls, account.access_token, settings, account.host)
@@ -118,3 +255,73 @@ def get_client(settings: Settings | None = None, client_cls=InstagramClient):
         except (InstagramError, KeyError):
             pass  # the old token still works until it expires; try again next time
     return client, account
+
+
+# ---------------------------------------------------------------- videos -> accounts
+def set_video_account(video_id: str, key: str, settings: Settings | None = None) -> Account:
+    from autoreel.database import session_scope
+    from autoreel.models import VideoAccount
+
+    account = get_account(key, settings)
+    if account is None:
+        raise InstagramError(f"No account called '{key}'. See: python -m autoreel.cli accounts")
+    with session_scope() as session:
+        row = session.get(VideoAccount, video_id) or VideoAccount(video_id=video_id)
+        row.account_key = account.key
+        session.merge(row)
+    return account
+
+
+def video_account_keys() -> dict[str, str]:
+    """video_id -> account key, for videos that have one set."""
+    from autoreel.database import session_scope
+    from autoreel.models import VideoAccount
+
+    with session_scope() as session:
+        return {row.video_id: row.account_key for row in session.query(VideoAccount).all()}
+
+
+def account_key_for_video(video_id: str, settings: Settings | None = None) -> str:
+    accounts = list_accounts(settings)
+    known = {a.key for a in accounts}
+    key = video_account_keys().get(video_id)
+    if key in known:
+        return key
+    return accounts[0].key if accounts else ""
+
+
+def account_for_video(video_id: str, settings: Settings | None = None) -> Account | None:
+    key = account_key_for_video(video_id, settings)
+    return get_account(key, settings) if key else None
+
+
+def account_for_post(post_id: str, settings: Settings | None = None) -> Account | None:
+    from autoreel.database import session_scope
+    from autoreel.models import ScheduledPost
+
+    with session_scope() as session:
+        post = session.get(ScheduledPost, post_id)
+        video_id = post.video_id if post else ""
+    return account_for_video(video_id, settings) if video_id else default_account(settings)
+
+
+def post_account_keys(settings: Settings | None = None) -> dict[str, str]:
+    """video_id -> account key for every video (default account filled in)."""
+    from autoreel.database import session_scope
+    from autoreel.models import Video
+
+    accounts = list_accounts(settings)
+    known = {a.key for a in accounts}
+    fallback = accounts[0].key if accounts else ""
+    chosen = video_account_keys()
+    with session_scope() as session:
+        ids = [v.id for v in session.query(Video).all()]
+    return {vid: (chosen.get(vid) if chosen.get(vid) in known else fallback) for vid in ids}
+
+
+def speech_language(video_id: str, settings: Settings | None = None) -> str | None:
+    """The spoken language to tell Whisper, if the video was given an account; else None
+    (Whisper detects it by itself)."""
+    key = video_account_keys().get(video_id)
+    account = get_account(key, settings) if key else None
+    return account.language if account else None

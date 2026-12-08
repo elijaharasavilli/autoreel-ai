@@ -142,6 +142,10 @@ class ProgressPrinter:
 
 def cmd_transcribe(args: argparse.Namespace) -> int:
     language = None if args.language == "auto" else args.language
+    if language is None:  # the video's account decides (Telugu, Hindi...), else auto-detect
+        from autoreel.publish.account import speech_language
+
+        language = speech_language(args.video_id)
     print("Loading speech model (first time downloads about 460 MB)...")
     try:
         result = transcribe_video(
@@ -397,6 +401,166 @@ def cmd_ig_connect(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_accounts(args: argparse.Namespace) -> int:
+    from autoreel.publish.account import LANGUAGES, list_accounts
+
+    accounts = list_accounts()
+    if not accounts:
+        print("No Instagram account yet. Run: python -m autoreel.cli ig-connect")
+        return 1
+    settings = get_settings()
+    for i, a in enumerate(accounts):
+        default = "  (default)" if i == 0 else ""
+        writes = LANGUAGES.get(a.writes_in, a.writes_in)
+        print(f"{a.key:<10} @{a.username or '?'}{default}")
+        print(f"           videos: {LANGUAGES.get(a.language, a.language)}, captions: {writes}")
+        print(
+            f"           times: {a.times(settings)}  (max {a.daily_max(settings)}/day, "
+            f"{a.series_daily_max(settings)} per series)"
+        )
+        folder = settings.inbox_dir / a.key
+        print(f"           inbox: {folder}")
+    print("\nVideos copied into an account's inbox folder are posted to that account.")
+    return 0
+
+
+def cmd_account_add(args: argparse.Namespace) -> int:
+    from autoreel.publish.account import connect
+
+    try:
+        account = connect(
+            args.token,
+            args.ig_id,
+            key=args.key.lower(),
+            label=args.label or args.key.title(),
+            language=args.language,
+            caption_language=args.caption_language,
+            publish_times=args.times,
+            max_per_day=args.max_per_day,
+            per_series_per_day=args.per_series,
+        )
+        client, _ = get_client(account=account)
+        used, total = client.publishing_limit(account.user_id)
+    except InstagramError as exc:
+        print(f"[ERROR] {exc}")
+        return 1
+    folder = get_settings().inbox_dir / account.key
+    folder.mkdir(parents=True, exist_ok=True)
+    print(f"Saved account '{account.key}': @{account.username} (ID {account.user_id})")
+    print(f"Posts through the API in the last 24 h: {used}/{total}")
+    print(f"Drop its videos into: {folder}")
+    print("Restart Autopilot so it starts posting for this account.")
+    return 0
+
+
+def cmd_account_remove(args: argparse.Namespace) -> int:
+    from autoreel.publish.account import get_account, remove_account
+
+    if get_account(args.key) is None:
+        print(f"[ERROR] No account called '{args.key}'.")
+        return 1
+    remove_account(args.key)
+    print(f"Removed '{args.key}'. Its videos now use the default account; nothing was deleted.")
+    return 0
+
+
+def cmd_video_account(args: argparse.Namespace) -> int:
+    from autoreel.publish.account import account_for_video, set_video_account
+
+    if not args.key:
+        account = account_for_video(args.video_id)
+        print(f"{account.key} (@{account.username})" if account else "No account connected.")
+        return 0
+    try:
+        account = set_video_account(args.video_id, args.key)
+    except InstagramError as exc:
+        print(f"[ERROR] {exc}")
+        return 1
+    print(f"This video's parts will be posted to {account.name} (@{account.username}).")
+    print("Already scheduled parts: run 'rearrange' so they get this account's times.")
+    return 0
+
+
+def cmd_relay_setup(args: argparse.Namespace) -> int:
+    from autoreel.relay.handover import push_config
+    from autoreel.relay.transport import RelayError, transport_from_settings
+
+    settings = get_settings()
+    try:
+        transport = transport_from_settings(settings)
+        print(f"Connecting to {settings.relay_host} ...")
+        out = transport.run(
+            "python3 --version; command -v cloudflared >/dev/null && echo cloudflared-ok "
+            "|| echo cloudflared-missing; systemctl is-active autoreel-relay 2>/dev/null || true"
+        )
+        print(out.strip())
+        push_config(settings, transport)
+    except RelayError as exc:
+        print(f"[ERROR] {exc}")
+        return 1
+    print("Sent accounts and Telegram settings to the server (only you can read them there).")
+    if "cloudflared-missing" in out:
+        print("[WARN] cloudflared is not installed on the server: run the install script there.")
+    print("Run this again whenever you add an account or change a token.")
+    return 0
+
+
+def cmd_relay_sync(args: argparse.Namespace) -> int:
+    from autoreel.relay.handover import handover, sync_results
+    from autoreel.relay.transport import RelayError
+
+    try:
+        synced = sync_results()
+        for title in synced.published:
+            print(f"[POSTED BY SERVER] {title}")
+        for title in synced.failed:
+            print(f"[FAILED ON SERVER] {title}")
+        print("Sending parts due soon (rendering them first if needed)...")
+        result = handover()
+    except RelayError as exc:
+        print(f"[ERROR] {exc}")
+        return 1
+    for title in result.sent:
+        print(f"[SENT] {title}")
+    for title in result.updated:
+        print(f"[UPDATED] {title}")
+    for title in result.cancelled:
+        print(f"[CANCELLED] {title}")
+    for title in result.waiting[:5]:
+        print(f"[LATER] {title}")
+    for error in result.errors:
+        print(f"[ERROR] {error}")
+    return 1 if result.errors else 0
+
+
+def cmd_relay_status(args: argparse.Namespace) -> int:
+    import json as _json
+
+    from autoreel.relay.handover import relay_status_line
+    from autoreel.relay.transport import RelayError, transport_from_settings
+
+    settings = get_settings()
+    if not settings.relay_host:
+        print("No cloud server set up (AUTOREEL_RELAY_HOST is empty).")
+        return 1
+    print(relay_status_line(settings))
+    try:
+        text = transport_from_settings(settings).get_text("results.json")
+    except RelayError as exc:
+        print(f"[ERROR] {exc}")
+        return 1
+    if not text:
+        print("The server has not posted anything yet.")
+        return 0
+    data = _json.loads(text)
+    counts: dict[str, int] = {}
+    for job in data.get("jobs", {}).values():
+        counts[job.get("status", "?")] = counts.get(job.get("status", "?"), 0) + 1
+    print(f"Server last active: {data.get('updated_at', '?')}")
+    print("Posts on the server: " + ", ".join(f"{n} {k}" for k, n in sorted(counts.items())))
+    return 0
+
+
 def cmd_tunnel_test(args: argparse.Namespace) -> int:
     import urllib.request
 
@@ -472,8 +636,10 @@ def cmd_publish_now(args: argparse.Namespace) -> int:
     from datetime import datetime
 
     try:
+        from autoreel.publish.account import account_for_post
+
         reschedule_post(args.post_id, datetime.now().astimezone())
-        client, account = get_client()
+        client, account = get_client(account=account_for_post(args.post_id))
     except (ScheduleError, InstagramError) as exc:
         print(f"[ERROR] {exc}")
         return 1
@@ -517,7 +683,9 @@ def cmd_take_down(args: argparse.Namespace) -> int:
         print("Nothing deleted.")
         return 1
     try:
-        client, _ = get_client()
+        from autoreel.publish.account import account_for_post
+
+        client, _ = get_client(account=account_for_post(args.post_id))
         outcome = take_down(client, args.post_id)
     except InstagramError as exc:
         print(f"[ERROR] {exc}")
@@ -575,15 +743,25 @@ def cmd_worker(args: argparse.Namespace) -> int:
 
 
 def cmd_analytics_collect(args: argparse.Namespace) -> int:
-    try:
-        client, _ = get_client()
-    except InstagramError as exc:
-        print(f"[ERROR] {exc}")
+    from autoreel.publish.account import list_accounts
+
+    accounts = list_accounts()
+    if not accounts:
+        print("[ERROR] Instagram is not connected. Run: python -m autoreel.cli ig-connect")
         return 1
-    result = collect_metrics(client, force=args.force)
-    print(f"Updated {result.collected} Reel(s), skipped {result.skipped} (checked recently).")
-    for problem in result.failed:
-        print(f"  [WARN] {problem}")
+    for account in accounts:
+        try:
+            client, _ = get_client(account=account)
+        except InstagramError as exc:
+            print(f"[ERROR] {account.name}: {exc}")
+            continue
+        result = collect_metrics(client, force=args.force, account_key=account.key)
+        print(
+            f"{account.name}: updated {result.collected} Reel(s), "
+            f"skipped {result.skipped} (checked recently)."
+        )
+        for problem in result.failed:
+            print(f"  [WARN] {problem}")
     return 0
 
 
@@ -833,6 +1011,39 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--token", help="paste a token instead of reading it from .env")
     p.add_argument("--account-id", help="Instagram account ID (if not found automatically)")
     p.set_defaults(func=cmd_ig_connect)
+
+    p = sub.add_parser("accounts", help="list your Instagram accounts")
+    p.set_defaults(func=cmd_accounts)
+
+    p = sub.add_parser("account-add", help="add (or change) an Instagram account")
+    p.add_argument("key", help="short name, also the inbox folder: english, telugu, hindi")
+    p.add_argument("--ig-id", required=True, help="Instagram account ID from Meta")
+    p.add_argument("--language", default="en", choices=["en", "te", "hi"])
+    p.add_argument("--caption-language", default="", choices=["", "en", "te", "hi"])
+    p.add_argument("--label", default="", help="name in messages, e.g. Telugu")
+    p.add_argument("--token", default=None, help="only if it has its own token")
+    p.add_argument("--times", default="", help="posting times, e.g. 19:00,21:00")
+    p.add_argument("--max-per-day", type=int, default=0)
+    p.add_argument("--per-series", type=int, default=0)
+    p.set_defaults(func=cmd_account_add)
+
+    p = sub.add_parser("account-remove", help="forget an Instagram account")
+    p.add_argument("key")
+    p.set_defaults(func=cmd_account_remove)
+
+    p = sub.add_parser("video-account", help="show or set which account a video posts to")
+    p.add_argument("video_id")
+    p.add_argument("key", nargs="?", default="")
+    p.set_defaults(func=cmd_video_account)
+
+    p = sub.add_parser("relay-setup", help="connect the cloud server and send it your accounts")
+    p.set_defaults(func=cmd_relay_setup)
+
+    p = sub.add_parser("relay-sync", help="send parts to the cloud server and read its results")
+    p.set_defaults(func=cmd_relay_sync)
+
+    p = sub.add_parser("relay-status", help="what the cloud server is doing")
+    p.set_defaults(func=cmd_relay_status)
 
     p = sub.add_parser("tunnel-test", help="check the temporary public link works")
     p.add_argument("file", help="any rendered MP4")

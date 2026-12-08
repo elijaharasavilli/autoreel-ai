@@ -88,32 +88,60 @@ def free_slots(
         day += timedelta(days=1)
 
 
+def account_limits(video_id: str, settings: Settings) -> tuple[str, list[time], int, int]:
+    """(account key, posting times, max posts a day, max per series a day) for a video.
+
+    Every Instagram account has its own times and its own daily limit.
+    """
+    from autoreel.publish.account import account_for_video
+
+    account = account_for_video(video_id, settings)
+    if account is None:
+        return (
+            "",
+            parse_times(settings.publish_times),
+            settings.publish_max_per_day,
+            settings.publish_per_series_per_day,
+        )
+    return (
+        account.key,
+        parse_times(account.times(settings)),
+        account.daily_max(settings),
+        account.series_daily_max(settings),
+    )
+
+
 def series_times(video_id: str, settings: Settings) -> tuple[list[time], int]:
     """Each series gets its own posting times so series take turns (A, B, A, B).
 
     With times 10:00, 13:00, 18:00, 21:00 and 2 posts per series:
     first series -> 10:00 and 18:00, second series -> 13:00 and 21:00.
+    Only series of the same Instagram account share (and split) its times.
     """
-    times = parse_times(settings.publish_times)
+    from autoreel.publish.account import post_account_keys
+
+    key, times, daily_max, per_series_max = account_limits(video_id, settings)
     with session_scope() as session:
         if session.query(Series).filter_by(video_id=video_id).first() is None:
-            return times, settings.publish_max_per_day
+            return times, daily_max
         busy = {
             p.video_id
             for p in session.query(ScheduledPost)
             .filter(ScheduledPost.status.in_([PostStatus.SCHEDULED, PostStatus.PUBLISHING]))
             .all()
         }
+        keys = post_account_keys(settings)
         active = sorted(
             (
                 s
                 for s in session.query(Series).all()
-                if s.video_id in busy or s.video_id == video_id
+                if (s.video_id in busy or s.video_id == video_id)
+                and keys.get(s.video_id, key) == key
             ),
             key=lambda s: as_utc(s.created_at),
         )
         lane = [s.video_id for s in active].index(video_id)
-    per_series = max(1, settings.publish_per_series_per_day)
+    per_series = max(1, per_series_max)
     lanes = max(len(active), max(1, len(times) // per_series))
     lane_times = [t for i, t in enumerate(times) if i % lanes == lane % lanes]
     return (lane_times or times), per_series
@@ -174,7 +202,12 @@ def schedule_clips(
         def when(p):
             return as_utc(p.published_at or p.scheduled_at)
 
-        taken = [when(p) for p in active]
+        from autoreel.publish.account import post_account_keys
+
+        keys = post_account_keys(settings)
+        key, _times, daily_max, _ = account_limits(video_id, settings)
+        same_account = [p for p in active if keys.get(p.video_id, key) == key]
+        taken = [when(p) for p in same_account]
         own_taken = [when(p) for p in active if p.video_id == video_id]
 
     times, own_max = series_times(video_id, settings)
@@ -186,13 +219,9 @@ def schedule_clips(
             yield first
             taken.append(first)
             own_taken.append(first)
-            yield from free_slots(
-                first, times, settings.publish_max_per_day, taken, own_taken, own_max
-            )
+            yield from free_slots(first, times, daily_max, taken, own_taken, own_max)
         else:
-            yield from free_slots(
-                local_now(), times, settings.publish_max_per_day, taken, own_taken, own_max
-            )
+            yield from free_slots(local_now(), times, daily_max, taken, own_taken, own_max)
 
     slots = slot_times()
     outcomes: list[ScheduleOutcome] = []
@@ -333,15 +362,17 @@ def rearrange_waiting(start_day: date | None = None, settings: Settings | None =
         order = {s.video_id: as_utc(s.created_at) for s in session.query(Series).all()}
     videos = sorted(by_video, key=lambda v: order.get(v, datetime.max.replace(tzinfo=UTC)))
 
-    taken: list[datetime] = []
+    taken: dict[str, list[datetime]] = {}  # per Instagram account
     plan: list[tuple[str, datetime]] = []
     for video_id in videos:
+        key, _times, daily_max, _ = account_limits(video_id, settings)
         times, own_max = series_times(video_id, settings)
         own: list[datetime] = []
-        slots = free_slots(start, times, settings.publish_max_per_day, taken, own, own_max)
+        account_taken = taken.setdefault(key, [])
+        slots = free_slots(start, times, daily_max, account_taken, own, own_max)
         for _, post_id in sorted(by_video[video_id]):
             slot = next(slots)
-            taken.append(slot)
+            account_taken.append(slot)
             own.append(slot)
             plan.append((post_id, slot))
 

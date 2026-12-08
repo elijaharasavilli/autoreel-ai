@@ -164,7 +164,7 @@ def ask_to_delete(query: str, settings: Settings) -> str:
 
 def confirm_delete(settings: Settings) -> str:
     from autoreel.automation.state import load_state, update_state
-    from autoreel.publish.account import get_client
+    from autoreel.publish.account import account_for_post, get_client
 
     pending = load_state(settings).get("pending_delete")
     update_state(settings, pending_delete=None)
@@ -173,7 +173,7 @@ def confirm_delete(settings: Settings) -> str:
     if datetime.fromisoformat(pending["expires"]) < datetime.now(UTC):
         return "Too late: 2 minutes passed. Send /delete again."
     try:
-        client, _ = get_client(settings)
+        client, _ = get_client(settings, account=account_for_post(pending["post_id"], settings))
         outcome = take_down(client, pending["post_id"])
     except InstagramError as exc:
         text = str(exc)

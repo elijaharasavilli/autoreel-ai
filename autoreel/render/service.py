@@ -91,6 +91,18 @@ def select_clips(video_id: str, clip_ids: list[str] | None, include_all: bool) -
     return sorted(clips, key=lambda c: (order.get(c.kind, 2), c.part_number or 0, c.rank or 0))
 
 
+# Windows' built-in "Nirmala UI" has Telugu and Hindi letters; Arial has neither.
+INDIC_FONT = "Nirmala UI"
+
+
+def subtitle_font_for(video_id: str, current: str) -> str:
+    """Telugu or Hindi videos need a font that has those letters."""
+    from autoreel.publish.account import speech_language
+
+    language = speech_language(video_id)
+    return INDIC_FONT if language in ("te", "hi") and current == "Arial" else current
+
+
 def render_clips(
     video_id: str,
     rs: RenderSettings,
@@ -121,6 +133,7 @@ def render_clips(
 
     if video_has_own_subtitles(video_id):  # the video already has subtitles: don't add ours
         rs = rs.model_copy(update={"theme": "none"})
+    rs = rs.model_copy(update={"font": subtitle_font_for(video_id, rs.font)})
     out_dir = settings.outputs_dir / video_id
     out_dir.mkdir(parents=True, exist_ok=True)
     update_active_job(video_id, status=JobStatus.RUNNING, current_stage="rendering", progress=0.0)

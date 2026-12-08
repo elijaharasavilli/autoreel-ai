@@ -84,7 +84,7 @@ def test_telegram_delete_needs_confirm_and_reposts(live, app_env, monkeypatch):
     from autoreel.publish import account
 
     post_ids, fake = live
-    monkeypatch.setattr(account, "get_client", lambda settings=None: (fake, None))
+    monkeypatch.setattr(account, "get_client", lambda settings=None, **kw: (fake, None))
 
     assert "Nothing to confirm" in handle_command("/confirm", app_env)
     ask = handle_command("/delete sand 2", app_env)
@@ -117,7 +117,7 @@ def test_missing_permission_is_explained(live, app_env, monkeypatch):
     from autoreel.publish import account
 
     monkeypatch.setattr(
-        account, "get_client", lambda settings=None: (DeletingInstagram(refuse=True), None)
+        account, "get_client", lambda settings=None, **kw: (DeletingInstagram(refuse=True), None)
     )
     handle_command("/delete last", app_env)
     assert "doesn't have the permission" in handle_command("/confirm", app_env)

@@ -111,6 +111,16 @@ def page_add_video() -> None:
         format_func=MODE_HELP.get,
         horizontal=True,
     )
+    from autoreel.publish.account import list_accounts
+
+    accounts = list_accounts()
+    account_key = ""
+    if len(accounts) > 1:
+        account_key = st.selectbox(
+            "Instagram account (its language is used for speech and captions)",
+            [a.key for a in accounts],
+            format_func=lambda k: next(f"{a.name} (@{a.username})" for a in accounts if a.key == k),
+        )
     auto_start = st.checkbox("Start transcribing and planning right away", value=True)
 
     upload_tab, path_tab = st.tabs(["Upload a file", "Add from a file path (big videos)"])
@@ -152,6 +162,10 @@ def page_add_video() -> None:
     for warning in result.warnings:
         st.warning(warning)
     st.session_state["video_id"] = result.video_id
+    if account_key:
+        from autoreel.publish.account import set_video_account
+
+        set_video_account(result.video_id, account_key)
     chosen_name = series_name.strip() or name_from_filename(source.name.split("_", 2)[-1])
     if chosen_name and mode == "sequential":
         info = set_series(result.video_id, chosen_name)
@@ -482,6 +496,31 @@ def page_videos() -> None:
         else:
             st.caption("No series name yet: parts are labelled 'Part N' only.")
 
+    from autoreel.publish.account import (
+        account_key_for_video,
+        list_accounts,
+        set_video_account,
+    )
+
+    accounts = list_accounts()
+    if len(accounts) > 1:
+        with st.container(border=True):
+            keys = [a.key for a in accounts]
+            current = account_key_for_video(video.id)
+            picked = st.selectbox(
+                "Instagram account",
+                keys,
+                index=keys.index(current) if current in keys else 0,
+                format_func=lambda k: next(
+                    f"{a.name} (@{a.username})" for a in accounts if a.key == k
+                ),
+                key=f"account-{video.id}",
+            )
+            if picked != current:
+                set_video_account(video.id, picked)
+                notify("Account saved. Waiting parts: use Rearrange (or /rearrange) for its times.")
+                st.rerun()
+
     with st.container(border=True):
         choice, detected, confidence = subtitle_status(video.id)
         found = (
@@ -574,10 +613,23 @@ def page_publish() -> None:
     st.header("Publish to Instagram")
 
     account = load_account()
+    from autoreel.publish.account import LANGUAGES, list_accounts
+
     with st.container(border=True):
-        st.subheader("1. Instagram account")
-        if account:
-            st.success(f"Connected to @{account.username}")
+        st.subheader("1. Instagram accounts")
+        accounts = list_accounts()
+        if accounts:
+            for i, acc in enumerate(accounts):
+                default = " (default)" if i == 0 else ""
+                st.success(
+                    f"{acc.name}{default}: @{acc.username} · "
+                    f"{LANGUAGES.get(acc.language, acc.language)} videos · "
+                    f"posts at {acc.times(settings)} (max {acc.daily_max(settings)}/day)"
+                )
+            st.caption(
+                "Add more accounts with: python -m autoreel.cli account-add telugu "
+                "--ig-id ID --language te"
+            )
         else:
             st.info("Not connected yet. Paste your Instagram access token below.")
         token = st.text_input("Access token", type="password", help="Kept only on this computer.")
@@ -596,9 +648,8 @@ def page_publish() -> None:
     with st.container(border=True):
         st.subheader("2. Automatic posting")
         st.caption(
-            f"Posts go out at {settings.publish_times} "
-            f"(max {settings.publish_max_per_day} per day). "
-            "The worker must be running and this laptop switched on."
+            "Each account posts at its own times (see above). "
+            "The worker (or Autopilot) must be running, or the cloud server set up."
         )
         worker = runner.get(WORKER_KEY)
         if worker and worker.running:
@@ -682,11 +733,11 @@ def page_publish() -> None:
                 if c2.button(
                     "Take off Instagram, keep as draft", key=f"td-{post.id}", disabled=not sure
                 ):
-                    from autoreel.publish.account import get_client
+                    from autoreel.publish.account import account_for_post, get_client
                     from autoreel.publish.drafts import take_down
 
                     try:
-                        client, _ = get_client()
+                        client, _ = get_client(account=account_for_post(post.id))
                         take_down(client, post.id)
                         notify("Deleted on Instagram and saved as a draft")
                     except InstagramError as exc:
