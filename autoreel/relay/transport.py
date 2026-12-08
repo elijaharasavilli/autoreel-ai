@@ -10,10 +10,14 @@ server (default ~/autoreel-relay):
     results.json             what the server did (the laptop reads this)
 """
 
+import logging
 import shlex
 import shutil
 import subprocess
+import time
 from pathlib import Path
+
+log = logging.getLogger(__name__)
 
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
@@ -94,6 +98,7 @@ class SshTransport(Transport):
             "-o", "StrictHostKeyChecking=accept-new",
             "-o", "ConnectTimeout=20",
             "-o", "ServerAliveInterval=30",
+            "-o", "ServerAliveCountMax=6",
         ]  # fmt: skip
         if self.key:
             options += ["-i", str(Path(self.key).expanduser())]
@@ -103,9 +108,13 @@ class SshTransport(Transport):
         return f"{self.folder}/{remote}"
 
     def _exec(self, args: list[str], timeout: float) -> subprocess.CompletedProcess:
+        # stdin from nothing: on Windows, ssh/scp that share the console's input can
+        # stay open after the command has finished, until the time limit kills them.
+        started = time.monotonic()
         try:
             result = subprocess.run(
                 args,
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
@@ -114,14 +123,16 @@ class SshTransport(Transport):
                 creationflags=NO_WINDOW,
             )
         except subprocess.TimeoutExpired as exc:
+            log.debug("relay: %s timed out after %.0f s", Path(args[0]).name, timeout)
             raise RelayError("The server did not answer in time (internet slow or down?)") from exc
+        log.debug("relay: %s took %.1f s", Path(args[0]).name, time.monotonic() - started)
         if result.returncode != 0:
             message = (result.stderr or result.stdout).strip().splitlines()
             raise RelayError(message[-1] if message else f"ssh exit code {result.returncode}")
         return result
 
     def run(self, command: str, timeout: float = 120) -> str:
-        return self._exec([self.ssh, *self._options(), self.host, command], timeout).stdout
+        return self._exec([self.ssh, "-n", *self._options(), self.host, command], timeout).stdout
 
     def put(self, local: Path, remote: str) -> None:
         target = self._remote(remote)
