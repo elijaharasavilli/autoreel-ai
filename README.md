@@ -2,7 +2,7 @@
 
 Turn long videos into script-aware short clips, then publish to Instagram and track analytics.
 Runs fully locally and free: Python, FFmpeg, faster-whisper and Ollama.
-
+https://github.com/user-attachments/assets/62578654-5e7a-4b63-a7e0-2a7e84b77d3a
 ## Why I built it
 Cutting one long video into a Reel series by hand took hours: find good cut points, add subtitles, write captions, make covers and post each part on time. Doing that for three channels in three languages (English, Telugu, Hindi) was not realistic. AutoReel AI does all of it: drop a video in a folder and the parts post themselves, each ending on a cliffhanger.
 
