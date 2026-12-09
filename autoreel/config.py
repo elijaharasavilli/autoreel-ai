@@ -67,6 +67,18 @@ class Settings(BaseSettings):
     publish_also_story: bool = True  # also post every Reel's video as a Story
     cloudflared_path: str = "cloudflared"
 
+    # YouTube (optional): long parts posted to YouTube channels (see docs/YOUTUBE.md)
+    youtube_client_id: str = ""  # Google Cloud OAuth client, type "Desktop app"
+    youtube_client_secret: str = ""  # keep secret: only in .env, never on GitHub
+    youtube_privacy: str = "private"  # private, unlisted or public (public needs Google's audit)
+    youtube_category_id: str = "24"  # 24 = Entertainment, 1 = Film & Animation, 22 = People
+    youtube_publish_times: str = "18:30"  # default posting times for new YouTube channels
+    youtube_max_per_day: int = 1
+    youtube_clip_min_seconds: float = 1080.0  # 18 minutes
+    youtube_clip_preferred_seconds: float = 1200.0  # 20 minutes
+    youtube_clip_max_seconds: float = 1320.0  # 22 minutes
+    youtube_max_long_side: int = 1920  # bigger videos are scaled down to this (keeps shape)
+
     # Analytics
     analytics_interval_hours: float = 6.0  # how often the worker collects Instagram numbers
 

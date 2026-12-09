@@ -470,3 +470,147 @@ def dry_run_report(now: datetime | None = None) -> list[PublishResult]:
             PublishResult(post.id, post.title, status, "; ".join(problems) or "would be posted now")
         )
     return results
+
+
+# ---------------------------------------------------------------------- YouTube
+def youtube_text(post_id: str, settings: Settings | None = None) -> tuple[str, str, list[str]]:
+    """(title, description, tags) for a YouTube upload, from the same caption text.
+
+    The description links the previous part when it is already on YouTube.
+    """
+    from autoreel.publish.youtube import tags_from, video_description, video_title
+
+    with session_scope() as session:
+        post = session.get(ScheduledPost, post_id)
+        clip_id, title, video_id = post.clip_id, post.title, post.video_id
+    meta = get_post(clip_id)
+    caption = final_caption(meta) if meta else ""
+    series = get_series(video_id)
+    previous, _clip = previous_part_post(clip_id)
+    lines = [caption]
+    if previous is not None and previous.permalink:
+        lines.append(f"Previous part: {previous.permalink}")
+    extra_tags = [series.name] if series else []
+    return (
+        video_title(title),
+        video_description("\n\n".join(x for x in lines if x)),
+        tags_from(caption, extra_tags),
+    )
+
+
+def publish_youtube_post(
+    post_id: str,
+    client,
+    account,
+    settings: Settings | None = None,
+    sleep=time.sleep,
+) -> PublishResult:
+    """Upload one post to a YouTube channel (no tunnel, Story or comment needed)."""
+    from autoreel.publish.youtube import YouTubeError, video_url
+
+    settings = settings or get_settings()
+    with session_scope() as session:
+        claimed = (
+            session.query(ScheduledPost)
+            .filter_by(id=post_id, status=PostStatus.SCHEDULED)
+            .update(
+                {
+                    ScheduledPost.status: PostStatus.PUBLISHING,
+                    ScheduledPost.attempts: ScheduledPost.attempts + 1,
+                },
+                synchronize_session=False,
+            )
+        )
+        post = session.get(ScheduledPost, post_id)
+        title = post.title if post else ""
+        if not claimed:
+            return PublishResult(post_id, title, "skipped", "already being handled")
+        from autoreel.relay.handover import is_on_server
+
+        if is_on_server(session, post_id):
+            session.rollback()
+            return PublishResult(post_id, title, "skipped", "the cloud server posts this one")
+        session.refresh(post)
+        clip_id, path, attempts = post.clip_id, Path(post.video_path), post.attempts - 1
+
+    try:
+        if not post_video_ready(path) or clip_render_outdated(clip_id, path):
+            from autoreel.render.service import render_clip_now
+
+            path = render_clip_now(clip_id, settings)
+            _update(post_id, video_path=str(path))
+        meta = get_post(clip_id)
+        if meta is None or not meta.caption.strip():
+            raise InstagramError("This part has no caption text. Write one before posting.")
+        yt_title, description, tags = youtube_text(post_id, settings)
+        video_id = client.upload(
+            path,
+            yt_title,
+            description,
+            tags,
+            privacy=account.youtube_privacy(settings),
+            category_id=settings.youtube_category_id,
+            language=account.language,
+            sleep=sleep,
+        )
+        permalink = video_url(video_id)
+        _update(
+            post_id,
+            status=PostStatus.PUBLISHED,
+            media_id=video_id,
+            permalink=permalink,
+            published_at=datetime.now(UTC),
+            caption=description,
+            last_error=None,
+        )
+        note = None
+        try:
+            cover = make_cover(clip_id, settings=settings)
+            note = (
+                "thumbnail set"
+                if client.set_thumbnail(video_id, cover)
+                else "thumbnail not set (verify the channel by phone to allow custom thumbnails)"
+            )
+        except (MediaError, OSError, YouTubeError) as exc:
+            note = f"thumbnail not set ({exc})"
+        privacy = account.youtube_privacy(settings)
+        if privacy != "public":
+            note = f"{note}; uploaded as {privacy}" if note else f"uploaded as {privacy}"
+        return PublishResult(post_id, title, "published", "Posted!", permalink, note, None)
+    except Exception as exc:
+        transient = getattr(exc, "transient", False) or not isinstance(
+            exc, (InstagramError, YouTubeError)
+        )
+        message = str(exc)[:1000]
+        if transient and attempts + 1 < MAX_ATTEMPTS:
+            _update(
+                post_id,
+                status=PostStatus.SCHEDULED,
+                scheduled_at=datetime.now(UTC) + RETRY_DELAY * (attempts + 1),
+                last_error=message,
+            )
+            return PublishResult(post_id, title, "retry", message)
+        _update(post_id, status=PostStatus.FAILED, last_error=message)
+        return PublishResult(post_id, title, "failed", message)
+
+
+def run_due_youtube(
+    client,
+    account,
+    on_start: Callable[[str], None] | None = None,
+    settings: Settings | None = None,
+    **kwargs,
+) -> list[PublishResult]:
+    """Upload every due post of one YouTube channel, one at a time, parts in order."""
+    recover_stale()
+    results = []
+    for pid in due_posts(account_key=account.key):
+        reason = waiting_for_part(pid)
+        if reason:
+            _update(pid, last_error=reason)
+            continue
+        if on_start:
+            with session_scope() as session:
+                on_start(session.get(ScheduledPost, pid).title)
+        results.append(publish_youtube_post(pid, client, account, settings, **kwargs))
+    return results

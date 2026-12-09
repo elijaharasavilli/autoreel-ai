@@ -207,6 +207,9 @@ class Autopilot:
         many = len(accounts) > 1
         for account in accounts:  # every account posts with its own token and times
             tag = f"[{account.name}] " if many else ""
+            if account.is_youtube:
+                self.publish_due_youtube(account, tag)
+                continue
             try:
                 client, account = get_client(self.settings, account=account)
             except InstagramError as exc:
@@ -232,6 +235,29 @@ class Autopilot:
                     self.print(f"[STATS] {tag}updated {stats.collected} Reel(s)")
             except InstagramError as exc:
                 self.print(f"[STATS] {tag}skipped: {exc}")
+
+    def publish_due_youtube(self, account, tag: str) -> None:
+        from autoreel.publish.account import youtube_client
+        from autoreel.publish.publisher import run_due_youtube
+        from autoreel.publish.youtube import YouTubeError
+
+        try:
+            client = youtube_client(account, self.settings)
+        except YouTubeError as exc:
+            self.print(f"[WAIT] {tag}{exc}")
+            return
+
+        def starting(title: str) -> None:
+            self.notify.send(f"{tag}Uploading to YouTube now: {title} (long videos take a while)")
+
+        for r in run_due_youtube(client, account, on_start=starting, settings=self.settings):
+            if r.status == "published":
+                note = f"\n{r.story}" if r.story else ""
+                self.print(f"[POSTED] {tag}{r.title} {r.permalink or ''}{note}")
+                self.notify.send(f"{tag}Posted on YouTube: {r.title}\n{r.permalink or ''}{note}")
+            elif r.status == "failed":
+                self.print(f"[FAILED] {tag}{r.title}: {r.message}")
+                self.notify.send(f"{tag}Could not post on YouTube: {r.title}\n{r.message[:300]}")
 
     def weekly_report(self) -> None:
         now_local = datetime.now().astimezone()

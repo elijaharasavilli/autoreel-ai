@@ -47,6 +47,26 @@ def rules_from_settings(settings: Settings) -> DurationRules:
     )
 
 
+def rules_for_video(video_id: str, settings: Settings) -> DurationRules:
+    """The account's own part lengths (e.g. 18-22 minutes on YouTube), else the defaults."""
+    rules = rules_from_settings(settings)
+    try:
+        from autoreel.publish.account import account_for_video
+
+        account = account_for_video(video_id, settings)
+    except Exception:  # no accounts yet, or an older database
+        account = None
+    if account is None or not account.clip_max_seconds:
+        return rules
+    low = account.clip_min_seconds or rules.min_seconds
+    high = account.clip_max_seconds
+    preferred = account.clip_preferred_seconds or (low + high) / 2
+    low, preferred = min(low, high), min(max(preferred, low), high)
+    return DurationRules(
+        min_seconds=low, preferred_seconds=preferred, max_seconds=high, hard_max_seconds=high
+    )
+
+
 def _load_scenes(video_path: Path, cache: Path, status: StatusCallback) -> list[float]:
     if cache.exists():
         return json.loads(cache.read_text(encoding="utf-8"))
@@ -103,7 +123,7 @@ def plan_clips(
 ) -> PlanResult:
     settings = settings or get_settings()
     split_style = split_style or settings.split_style
-    rules = rules or rules_from_settings(settings)
+    rules = rules or rules_for_video(video_id, settings)
     status = on_status or (lambda _msg: None)
     warnings: list[str] = []
 

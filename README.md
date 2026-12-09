@@ -55,6 +55,7 @@ flowchart LR
 - [x] Phase 9: Instagram insights collection, analytics dashboard, evidence-based suggestions
 - [x] Several Instagram accounts (English, Telugu, Hindi): own language, times and limits (docs/ACCOUNTS.md)
 - [x] Cloud server: posts while the laptop sleeps or is off (docs/CLOUD_SETUP.md)
+- [x] YouTube channels (English, Telugu, Hindi): 18-22 minute parts in the original shape, own folders, times and limits, posted from the laptop or the cloud server (docs/YOUTUBE.md)
 - [x] Telegram /delete + /confirm: take a Reel off Instagram, keep it as a draft, /postdraft to repost
 - [x] Telegram /postnow: post the next part right away (others keep their times)
 - [x] Interrupted videos continue automatically after a restart; one job per video

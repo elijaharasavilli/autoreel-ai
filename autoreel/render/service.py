@@ -262,10 +262,43 @@ def _render_one(
     )
 
 
-def render_clip_now(clip_id: str, settings: Settings | None = None) -> Path:
-    """Render one clip (if needed) and return the video file. Used shortly before posting."""
+def render_settings_for_video(video_id: str, settings: Settings | None = None) -> RenderSettings:
+    """The look for this video's account. YouTube channels keep the original shape
+    (no crop, no blurred bars), scaled down only if the video is very large."""
     from autoreel.render.settings import settings_from_config
 
+    settings = settings or get_settings()
+    rs = settings_from_config(settings)
+    try:
+        from autoreel.publish.account import account_for_video
+
+        account = account_for_video(video_id, settings)
+    except Exception:
+        account = None
+    if account is None:
+        return rs
+    if account.layout in ("blur", "crop", "fit"):
+        rs = rs.model_copy(update={"layout": account.layout})
+    elif account.layout == "original":
+        with session_scope() as session:
+            video = session.get(Video, video_id)
+            source = Path(video.stored_path) if video else None
+        if source is not None and source.exists():
+            info = probe_video(source)
+            width, height = original_size(info.width, info.height, settings.youtube_max_long_side)
+            rs = rs.model_copy(update={"layout": "fit", "width": width, "height": height})
+    return rs
+
+
+def original_size(width: int, height: int, max_long_side: int) -> tuple[int, int]:
+    """Same shape as the source, even numbers (H.264 needs them), not bigger than the limit."""
+    width, height = max(int(width), 2), max(int(height), 2)
+    scale = min(1.0, max_long_side / max(width, height)) if max_long_side else 1.0
+    return max(int(width * scale) // 2 * 2, 2), max(int(height * scale) // 2 * 2, 2)
+
+
+def render_clip_now(clip_id: str, settings: Settings | None = None) -> Path:
+    """Render one clip (if needed) and return the video file. Used shortly before posting."""
     settings = settings or get_settings()
     with session_scope() as session:
         clip = session.get(Clip, clip_id)
@@ -273,7 +306,10 @@ def render_clip_now(clip_id: str, settings: Settings | None = None) -> Path:
             raise RenderError(f"No clip {clip_id}")
         video_id = clip.video_id
     results = render_clips(
-        video_id, settings_from_config(settings), clip_ids=[clip_id], settings=settings
+        video_id,
+        render_settings_for_video(video_id, settings),
+        clip_ids=[clip_id],
+        settings=settings,
     )
     result = results[0]
     if result.output_path is None:

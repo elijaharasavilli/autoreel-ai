@@ -1,4 +1,5 @@
-"""Instagram accounts: one or many (for example English, Telugu and Hindi channels).
+"""Accounts: Instagram accounts and YouTube channels (for example English, Telugu and
+Hindi channels on each).
 
 Every account is saved in data/secrets/accounts.json (data/ is never committed):
 its Instagram ID, token, language and its own posting times. Each video belongs
@@ -10,6 +11,10 @@ to one account; videos without one use the default account.
 
 The older single-account file (data/secrets/instagram.json) is moved over
 automatically the first time, as the "english" account.
+
+YouTube channels are accounts too (platform "youtube"): `user_id` is the channel ID and
+`access_token` keeps the channel's refresh token. They can have their own part lengths
+(e.g. 18-22 minutes) and keep the video's original shape instead of cropping it.
 """
 
 import json
@@ -22,6 +27,7 @@ from autoreel.publish.instagram import InstagramClient, InstagramError
 
 REFRESH_AFTER = timedelta(days=7)
 LANGUAGES = {"en": "English", "te": "Telugu", "hi": "Hindi"}
+PLATFORMS = ("instagram", "youtube")
 KEY_PATTERN = re.compile(r"^[a-z][a-z0-9_-]{0,23}$")
 
 
@@ -40,10 +46,27 @@ class Account:
     max_per_day: int = 0  # 0 = AUTOREEL_PUBLISH_MAX_PER_DAY
     per_series_per_day: int = 0  # 0 = AUTOREEL_PUBLISH_PER_SERIES_PER_DAY
     extra: dict = field(default_factory=dict)
+    platform: str = "instagram"  # "instagram" or "youtube"
+    clip_min_seconds: float = 0.0  # 0 = AUTOREEL_CLIP_MIN_SECONDS
+    clip_preferred_seconds: float = 0.0
+    clip_max_seconds: float = 0.0
+    layout: str = ""  # "" = AUTOREEL_RENDER_LAYOUT; "original" = keep the video's shape
+    privacy: str = ""  # YouTube only: private, unlisted or public ("" = AUTOREEL_YOUTUBE_PRIVACY)
+
+    @property
+    def is_youtube(self) -> bool:
+        return self.platform == "youtube"
+
+    @property
+    def platform_name(self) -> str:
+        return "YouTube" if self.is_youtube else "Instagram"
 
     @property
     def name(self) -> str:
         return self.label or self.key.title()
+
+    def youtube_privacy(self, settings: Settings) -> str:
+        return self.privacy or settings.youtube_privacy
 
     @property
     def writes_in(self) -> str:
@@ -138,6 +161,8 @@ def save_account(account: Account, settings: Settings | None = None, make_defaul
         )
     if account.language not in LANGUAGES:
         raise InstagramError(f"Language must be one of: {', '.join(LANGUAGES)}")
+    if account.platform not in PLATFORMS:
+        raise InstagramError(f"Platform must be one of: {', '.join(PLATFORMS)}")
     data = _read(settings)
     others = [a for a in data.get("accounts", []) if a.get("key") != account.key]
     data["accounts"] = [*others, _to_dict(account)]
@@ -244,6 +269,8 @@ def get_client(
     account = account or default_account(settings)
     if account is None:
         raise InstagramError("Instagram is not connected. Run: python -m autoreel.cli ig-connect")
+    if account.is_youtube:
+        raise InstagramError(f"'{account.key}' is a YouTube channel, not an Instagram account.")
     client = _make_client(client_cls, account.access_token, settings, account.host)
     if client.uses_instagram_login and datetime.now(UTC) - account.saved_at > REFRESH_AFTER:
         try:
@@ -325,3 +352,79 @@ def speech_language(video_id: str, settings: Settings | None = None) -> str | No
     key = video_account_keys().get(video_id)
     account = get_account(key, settings) if key else None
     return account.language if account else None
+
+
+# ---------------------------------------------------------------- YouTube channels
+def youtube_client(account: Account, settings: Settings | None = None, client_cls=None):
+    """A YouTube client for a connected channel."""
+    from autoreel.publish.youtube import YouTubeClient
+
+    settings = settings or get_settings()
+    cls = client_cls or YouTubeClient
+    return cls(settings.youtube_client_id, settings.youtube_client_secret, account.access_token)
+
+
+def connect_youtube(
+    key: str,
+    label: str = "",
+    language: str = "en",
+    settings: Settings | None = None,
+    authorize=None,
+    client_cls=None,
+    **options,
+) -> Account:
+    """Sign in to a YouTube channel in the browser and remember it as an account."""
+    from autoreel.publish.youtube import YouTubeClient, authorize_in_browser
+
+    settings = settings or get_settings()
+    key = (key or "").strip().lower()
+    if not KEY_PATTERN.match(key):
+        raise InstagramError(f"'{key}' can't be a channel name: use small letters, e.g. yt-telugu")
+    existing = get_account(key, settings)
+    if existing is not None and not existing.is_youtube:  # check before opening the browser
+        raise InstagramError(f"'{key}' is already an Instagram account. Pick another name.")
+    authorize = authorize or authorize_in_browser
+    tokens = authorize(settings.youtube_client_id, settings.youtube_client_secret)
+    cls = client_cls or YouTubeClient
+    client = cls(
+        settings.youtube_client_id, settings.youtube_client_secret, tokens["refresh_token"]
+    )
+    channel = client.my_channel()
+    account = existing or Account(
+        channel["id"],
+        channel.get("handle") or channel.get("title", ""),
+        tokens["refresh_token"],
+        datetime.now(UTC),
+        host="youtube",
+        key=key,
+        label=label,
+        language=language,
+        platform="youtube",
+        publish_times=settings.youtube_publish_times,
+        max_per_day=settings.youtube_max_per_day,
+        per_series_per_day=1,
+        clip_min_seconds=settings.youtube_clip_min_seconds,
+        clip_preferred_seconds=settings.youtube_clip_preferred_seconds,
+        clip_max_seconds=settings.youtube_clip_max_seconds,
+        layout="original",
+    )
+    account.user_id = channel["id"]
+    account.username = channel.get("handle") or channel.get("title", "")
+    account.access_token = tokens["refresh_token"]
+    account.saved_at = datetime.now(UTC)
+    account.label = label or account.label
+    account.language = language or account.language
+    account.extra = {**account.extra, "channel_title": channel.get("title", "")}
+    for name, value in options.items():
+        if value not in (None, "", 0) and hasattr(account, name):
+            setattr(account, name, value)
+    save_account(account, settings)
+    return account
+
+
+def instagram_accounts(settings: Settings | None = None) -> list[Account]:
+    return [a for a in list_accounts(settings) if not a.is_youtube]
+
+
+def youtube_accounts(settings: Settings | None = None) -> list[Account]:
+    return [a for a in list_accounts(settings) if a.is_youtube]

@@ -24,6 +24,18 @@ def worker_loop(interval: float = 60, once: bool = False, printer=print) -> None
             if not accounts:
                 raise InstagramError("Instagram is not connected. Run: ig-connect")
             for account in accounts:  # each account posts with its own token
+                if account.is_youtube:
+                    from autoreel.publish.account import youtube_client
+                    from autoreel.publish.publisher import run_due_youtube
+                    from autoreel.publish.youtube import YouTubeError
+
+                    try:
+                        for r in run_due_youtube(youtube_client(account), account):
+                            link = f" -> {r.permalink}" if r.permalink else ""
+                            printer(f"[{r.status.upper()}] [YouTube] {r.title}{link}")
+                    except YouTubeError as exc:
+                        printer(f"[WAIT] {account.name}: {exc}")
+                    continue
                 try:
                     client, account = get_client(account=account)
                     results = run_due(client, account.user_id, account_key=account.key)

@@ -412,8 +412,16 @@ def cmd_accounts(args: argparse.Namespace) -> int:
     for i, a in enumerate(accounts):
         default = "  (default)" if i == 0 else ""
         writes = LANGUAGES.get(a.writes_in, a.writes_in)
-        print(f"{a.key:<10} @{a.username or '?'}{default}")
+        print(f"{a.key:<10} {a.platform_name}: @{a.username or '?'}{default}")
         print(f"           videos: {LANGUAGES.get(a.language, a.language)}, captions: {writes}")
+        if a.clip_max_seconds:
+            shape = "original shape" if a.layout == "original" else (a.layout or "default look")
+            print(
+                f"           parts: {a.clip_min_seconds / 60:g}-{a.clip_max_seconds / 60:g} "
+                f"minutes, {shape}"
+            )
+        if a.is_youtube:
+            print(f"           uploads as: {a.youtube_privacy(settings)}")
         print(
             f"           times: {a.times(settings)}  (max {a.daily_max(settings)}/day, "
             f"{a.series_daily_max(settings)} per series)"
@@ -450,6 +458,48 @@ def cmd_account_add(args: argparse.Namespace) -> int:
     print(f"Posts through the API in the last 24 h: {used}/{total}")
     print(f"Drop its videos into: {folder}")
     print("Restart Autopilot so it starts posting for this account.")
+    return 0
+
+
+def cmd_youtube_connect(args: argparse.Namespace) -> int:
+    from autoreel.publish.account import connect_youtube
+    from autoreel.publish.youtube import YouTubeError
+
+    def minutes(value: float) -> float:
+        return round(value * 60, 1) if value else 0.0
+
+    try:
+        account = connect_youtube(
+            args.key.lower(),
+            label=args.label or args.key.replace("-", " ").title(),
+            language=args.language,
+            caption_language=args.caption_language,
+            publish_times=args.times,
+            max_per_day=args.max_per_day,
+            per_series_per_day=args.per_series,
+            privacy=args.privacy,
+            clip_min_seconds=minutes(args.min_minutes),
+            clip_preferred_seconds=minutes(args.preferred_minutes),
+            clip_max_seconds=minutes(args.max_minutes),
+        )
+    except (YouTubeError, InstagramError) as exc:
+        print(f"[ERROR] {exc}")
+        return 1
+    settings = get_settings()
+    folder = settings.inbox_dir / account.key
+    folder.mkdir(parents=True, exist_ok=True)
+    title = account.extra.get("channel_title") or account.username
+    print(f"Connected YouTube channel '{title}' as '{account.key}' (ID {account.user_id})")
+    print(
+        f"Parts: {account.clip_min_seconds / 60:g}-{account.clip_max_seconds / 60:g} minutes, "
+        f"original shape. Posting at {account.times(settings)} "
+        f"(max {account.daily_max(settings)}/day). Uploaded as: "
+        f"{account.youtube_privacy(settings)}."
+    )
+    print(f"Drop its videos into: {folder}")
+    if settings.relay_host:
+        print("Run relay-setup so the cloud server can post to this channel too.")
+    print("Restart Autopilot so it starts posting to this channel.")
     return 0
 
 
@@ -635,12 +685,25 @@ def cmd_reschedule(args: argparse.Namespace) -> int:
 def cmd_publish_now(args: argparse.Namespace) -> int:
     from datetime import datetime
 
+    from autoreel.publish.youtube import YouTubeError
+
     try:
         from autoreel.publish.account import account_for_post
 
         reschedule_post(args.post_id, datetime.now().astimezone())
-        client, account = get_client(account=account_for_post(args.post_id))
-    except (ScheduleError, InstagramError) as exc:
+        target = account_for_post(args.post_id)
+        if target is not None and target.is_youtube:
+            from autoreel.publish.account import youtube_client
+            from autoreel.publish.publisher import publish_youtube_post
+
+            print("Uploading to YouTube now (long videos take a while)...")
+            result = publish_youtube_post(args.post_id, youtube_client(target), target)
+            print(f"[{result.status.upper()}] {result.title} {result.permalink or result.message}")
+            if result.story:
+                print(result.story)
+            return 0 if result.status == "published" else 1
+        client, account = get_client(account=target)
+    except (ScheduleError, InstagramError, YouTubeError) as exc:
         print(f"[ERROR] {exc}")
         return 1
     from autoreel.automation.telegram import Notifier
@@ -750,6 +813,8 @@ def cmd_analytics_collect(args: argparse.Namespace) -> int:
         print("[ERROR] Instagram is not connected. Run: python -m autoreel.cli ig-connect")
         return 1
     for account in accounts:
+        if account.is_youtube:
+            continue  # numbers are collected for Instagram only (for now)
         try:
             client, _ = get_client(account=account)
         except InstagramError as exc:
@@ -1027,7 +1092,21 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--per-series", type=int, default=0)
     p.set_defaults(func=cmd_account_add)
 
-    p = sub.add_parser("account-remove", help="forget an Instagram account")
+    p = sub.add_parser("youtube-connect", help="connect a YouTube channel (opens the browser)")
+    p.add_argument("key", help="short name, also the inbox folder: yt-english, yt-telugu")
+    p.add_argument("--language", default="en", choices=["en", "te", "hi"])
+    p.add_argument("--caption-language", default="", choices=["", "en", "te", "hi"])
+    p.add_argument("--label", default="", help="name in messages, e.g. 'Telugu YouTube'")
+    p.add_argument("--times", default="", help="posting times, e.g. 18:30")
+    p.add_argument("--max-per-day", type=int, default=0)
+    p.add_argument("--per-series", type=int, default=0)
+    p.add_argument("--privacy", default="", choices=["", "private", "unlisted", "public"])
+    p.add_argument("--min-minutes", type=float, default=0, help="shortest part (default 18)")
+    p.add_argument("--preferred-minutes", type=float, default=0, help="aim for (default 20)")
+    p.add_argument("--max-minutes", type=float, default=0, help="longest part (default 22)")
+    p.set_defaults(func=cmd_youtube_connect)
+
+    p = sub.add_parser("account-remove", help="forget an Instagram account or YouTube channel")
     p.add_argument("key")
     p.set_defaults(func=cmd_account_remove)
 

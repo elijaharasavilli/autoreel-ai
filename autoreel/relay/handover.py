@@ -104,11 +104,11 @@ def _job_payload(post_id: str, settings: Settings) -> tuple[dict | None, str]:
     with session_scope() as session:
         post = session.get(ScheduledPost, post_id)
         clip = session.get(Clip, post.clip_id)
-        after_job, comment_on = None, None
+        after_job, comment_on, previous_url = None, None, None
         previous = _previous_part(session, post)
         if previous is not None:
             if previous.status == PostStatus.PUBLISHED and previous.media_id:
-                comment_on = previous.media_id
+                comment_on, previous_url = previous.media_id, previous.permalink
             elif is_on_server(session, previous.id):
                 after_job = session.get(RelayJob, previous.id).job_id
             else:
@@ -122,8 +122,29 @@ def _job_payload(post_id: str, settings: Settings) -> tuple[dict | None, str]:
         return None, "no caption yet"
     account = account_for_post(post_id, settings)
     if account is None:
-        return None, "no Instagram account"
+        return None, "no account"
     many = len(list_accounts(settings)) > 1
+    if account.is_youtube:
+        from autoreel.publish.publisher import youtube_text
+
+        yt_title, description, tags = youtube_text(post_id, settings)
+        return {
+            "platform": "youtube",
+            "account": account.key,
+            "label": account.name if many else "",
+            "title": title,
+            "scheduled_at": scheduled_at.astimezone(UTC).isoformat(),
+            "yt_title": yt_title,
+            "description": description,
+            "tags": tags,
+            "privacy": account.youtube_privacy(settings),
+            "category_id": settings.youtube_category_id,
+            "language": account.language,
+            "after_job": after_job,
+            "previous_url": previous_url,
+            "series": video_id,
+            "part": part,
+        }, ""
     comment_text = None
     if part and part > 1 and settings.publish_next_part_comment:
         comment_text = part_out_message(video_id, part)
@@ -203,6 +224,11 @@ def _files_for(post_id: str, settings: Settings) -> dict[str, Path]:
         files["cover"] = make_cover(clip_id, settings=settings)
     except (MediaError, OSError) as exc:
         log.warning("No cover for %s: %s", post_id, exc)
+    from autoreel.publish.account import account_for_post
+
+    account = account_for_post(post_id, settings)
+    if account is not None and account.is_youtube:
+        return files  # YouTube: the video and its thumbnail only
     if settings.publish_also_story:
         try:
             files["story"] = prepare_story_video(path)
@@ -420,6 +446,7 @@ def server_config(settings: Settings) -> dict:
         "cloudflared": "cloudflared",
         "accounts": {
             a.key: {
+                "platform": a.platform,
                 "user_id": a.user_id,
                 "username": a.username,
                 "access_token": a.access_token,
@@ -427,6 +454,10 @@ def server_config(settings: Settings) -> dict:
                 "label": a.name,
             }
             for a in accounts
+        },
+        "youtube": {
+            "client_id": settings.youtube_client_id,
+            "client_secret": settings.youtube_client_secret,
         },
         "telegram": {
             "token": settings.telegram_bot_token,

@@ -8,7 +8,8 @@ The laptop does all the heavy work (transcribing, captions, rendering) and
 copies finished posts here over SSH. This program:
 
 1. reads new or changed posts from incoming/
-2. posts each one when its time comes: Reel + cover + Story + "Part N is out" comment
+2. posts each one when its time comes: Reel + cover + Story + "Part N is out" comment,
+   or, for YouTube channels, uploads the long part with its title and thumbnail
 3. keeps the parts of a series in order (Part 5 waits until Part 4 is live)
 4. writes results.json, which the laptop reads to update its own records
 5. sends the usual Telegram messages, and deletes posted files after a few days
@@ -26,6 +27,7 @@ from pathlib import Path
 
 from autoreel.publish.instagram import InstagramClient, InstagramError
 from autoreel.publish.tunnel import public_urls_for
+from autoreel.publish.youtube import YouTubeClient, YouTubeError, video_url
 
 log = logging.getLogger("autoreel.relay")
 
@@ -80,6 +82,7 @@ class RelayServer:
         self,
         folder: Path,
         client_factory: Callable[[dict], object] | None = None,
+        youtube_factory: Callable[[dict, dict], object] | None = None,
         url_provider=public_urls_for,
         telegram: Telegram | None = None,
         sleep=time.sleep,
@@ -90,6 +93,7 @@ class RelayServer:
         for sub in ("incoming", "files"):
             (self.folder / sub).mkdir(parents=True, exist_ok=True)
         self.client_factory = client_factory
+        self.youtube_factory = youtube_factory
         self.url_provider = url_provider
         self.telegram = telegram
         self.sleep = sleep
@@ -220,6 +224,9 @@ class RelayServer:
                        "on the server. Run relay-setup on the laptop again.")  # fmt: skip
             tg.send(f"{tag}Could not post: {job.get('title')}\n{job['message']}")
             return
+        if account.get("platform") == "youtube":
+            self.publish_youtube(job_id, job, state, config, account, tg, tag)
+            return
         files_dir = self.folder / "files" / job_id
         names = job.get("files") or {}
         video = files_dir / names.get("video", "video.mp4")
@@ -303,6 +310,81 @@ class RelayServer:
             else:
                 job.update(status="failed", message=message)
                 tg.send(f"{tag}Could not post: {job.get('title')}\n{message[:300]}")
+
+    def _youtube(self, account: dict, config: dict):
+        if self.youtube_factory:
+            return self.youtube_factory(account, config)
+        keys = config.get("youtube") or {}
+        return YouTubeClient(
+            keys.get("client_id", ""), keys.get("client_secret", ""), account["access_token"]
+        )
+
+    def publish_youtube(self, job_id, job, state, config, account, tg, tag) -> None:
+        """Upload a long part to a YouTube channel (no tunnel, Story or comment)."""
+        files_dir = self.folder / "files" / job_id
+        names = job.get("files") or {}
+        video = files_dir / names.get("video", "video.mp4")
+        cover = files_dir / names["cover"] if names.get("cover") else None
+        if not video.exists():
+            job.update(status="failed", message="The video file is missing on the server")
+            tg.send(f"{tag}Could not post on YouTube: {job.get('title')}\n{job['message']}")
+            return
+        job["status"] = "publishing"
+        job["attempts"] = job.get("attempts", 0) + 1
+        self.save(state)
+        tg.send(f"{tag}Uploading to YouTube now: {job.get('title')}")
+        description = job.get("description", "")
+        before = state["jobs"].get(job.get("after_job") or "") or {}
+        previous_url = job.get("previous_url") or before.get("permalink")
+        if previous_url and previous_url not in description:
+            description = f"{description}\n\nPrevious part: {previous_url}".strip()
+        try:
+            client = self._youtube(account, config)
+            video_id = client.upload(
+                video,
+                job.get("yt_title") or job.get("title", ""),
+                description,
+                job.get("tags") or [],
+                privacy=job.get("privacy", "private"),
+                category_id=job.get("category_id", "24"),
+                language=job.get("language", ""),
+                sleep=self.sleep,
+            )
+            permalink = video_url(video_id)
+            job.update(
+                status="published",
+                media_id=video_id,
+                permalink=permalink,
+                published_at=now_utc().isoformat(),
+                message="Posted!",
+                next_try=None,
+            )
+            note = None
+            if cover and cover.exists():
+                try:
+                    note = (
+                        "thumbnail set"
+                        if client.set_thumbnail(video_id, cover)
+                        else "thumbnail not set (verify the channel by phone)"
+                    )
+                except YouTubeError as exc:
+                    note = f"thumbnail not set ({exc})"
+            if job.get("privacy", "private") != "public":
+                note = (note + "; " if note else "") + f"uploaded as {job.get('privacy')}"
+            extra = f"\n{note}" if note else ""
+            tg.send(f"{tag}Posted on YouTube: {job.get('title')}\n{permalink}{extra}")
+        except Exception as exc:
+            transient = getattr(exc, "transient", False) or not isinstance(exc, YouTubeError)
+            message = str(exc)[:1000]
+            if transient and job["attempts"] < MAX_ATTEMPTS:
+                job.update(
+                    status="pending",
+                    message=f"Will try again: {message}",
+                    next_try=(now_utc() + RETRY_DELAY * job["attempts"]).isoformat(),
+                )
+            else:
+                job.update(status="failed", message=message)
+                tg.send(f"{tag}Could not post on YouTube: {job.get('title')}\n{message[:300]}")
 
     def _comment(self, client, job: dict, state: dict) -> str | None:
         """On the previous part: 'Part N is out now!' (text written by the laptop)."""
