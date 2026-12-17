@@ -56,9 +56,9 @@ class ChatBot:
 
 @pytest.fixture
 def channels(app_env):
-    add("english", "en", "1", "thestoryloop.reels", "The Story Loop", "18:30")
-    add("telugu", "te", "2", "plottwist.theater", "Plot Twist Theater", "19:00")
-    add("hindi", "hi", "3", "intervalbang.reels", "Interval Bang", "18:00")
+    add("english", "en", "1", "english.stories.demo", "English Stories", "18:30")
+    add("telugu", "te", "2", "telugu.stories.demo", "Telugu Stories", "19:00")
+    add("hindi", "hi", "3", "hindi.stories.demo", "Hindi Stories", "18:00")
     return app_env
 
 
@@ -99,12 +99,12 @@ def test_whole_flow_lands_the_video_in_the_right_inbox(pilot, channels):
     p.handle_update({"update_id": 1, "message": video_message()})
     text, buttons = bot.sent[-1]
     assert "Which channel" in text and "4.8 MB" in text
-    assert "Interval Bang (Hindi)" in labels(buttons)
+    assert "Hindi Stories (Hindi)" in labels(buttons)
     tap(p, "ch:hindi")
     assert "series name" in bot.sent[-1][0]
     say(p, "love ki century")
     card, buttons = bot.sent[-1]
-    assert "Interval Bang (@intervalbang.reels), Hindi" in card
+    assert "Hindi Stories (@hindi.stories.demo), Hindi" in card
     assert "a new series, starting at Part 1" in card
     assert labels(buttons)[0] == "✅ Start"
     tap(p, "go")

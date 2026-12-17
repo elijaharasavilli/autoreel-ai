@@ -35,7 +35,7 @@ inbox -> transcribe -> plan -> captions
      ("Out of host capacity" means none free right now: try another availability
      domain or later.)
    - **SSH keys:** "Generate a key pair for me" > **Save private key**. Keep this file
-     safe, for example `C:\Users\Dell\.ssh\autoreel-cloud.key`.
+     safe, for example `$HOME\.ssh\autoreel-cloud.key`.
 3. Create. Copy the **Public IP address** from the instance page.
 
 **Important: Oracle may stop Always Free servers it considers idle** (very low CPU,
@@ -52,14 +52,14 @@ First push the latest code to GitHub (on the laptop: `git add .`, `git commit`, 
 On the laptop, in PowerShell, log in to the server once (answer **yes** the first time):
 
 ```powershell
-ssh -i C:\Users\Dell\.ssh\autoreel-cloud.key ubuntu@PUBLIC-IP
+ssh -i $HOME\.ssh\autoreel-cloud.key ubuntu@PUBLIC-IP
 ```
 
 Windows may refuse a key file that other users can read. If it says "UNPROTECTED
 PRIVATE KEY FILE", run this once and try again:
 
 ```powershell
-icacls C:\Users\Dell\.ssh\autoreel-cloud.key /inheritance:r /grant:r "$($env:USERNAME):(R)"
+icacls $HOME\.ssh\autoreel-cloud.key /inheritance:r /grant:r "$($env:USERNAME):(R)"
 ```
 
 Then, **on the server** (in that same window):
@@ -79,7 +79,7 @@ Add to `.env` (each on its own line):
 
 ```
 AUTOREEL_RELAY_HOST=ubuntu@PUBLIC-IP
-AUTOREEL_RELAY_SSH_KEY=C:/Users/Dell/.ssh/autoreel-cloud.key
+AUTOREEL_RELAY_SSH_KEY=C:/Users/YOUR-NAME/.ssh/autoreel-cloud.key
 ```
 
 Then:

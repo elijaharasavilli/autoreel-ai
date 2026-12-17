@@ -32,21 +32,21 @@ def add(key, language, user_id, username, label, times):
 
 @pytest.fixture
 def swapped(app_env):
-    """Like Elijah's setup: Interval Bang (really Hindi) saved as 'telugu', and the reverse."""
-    add("english", "en", "1", "thestoryloop.reels", "The Story Loop", "18:30,20:00")
-    add("telugu", "te", "2", "intervalbang.reels", "Interval Bang", "18:00,19:30")
-    add("hindi", "hi", "3", "plottwist.theater", "Plot Twist Theater", "19:00,20:30")
+    """A real mix-up: Hindi Stories (really Hindi) saved as 'telugu', and the reverse."""
+    add("english", "en", "1", "english.stories.demo", "English Stories", "18:30,20:00")
+    add("telugu", "te", "2", "hindi.stories.demo", "Hindi Stories", "18:00,19:30")
+    add("hindi", "hi", "3", "telugu.stories.demo", "Telugu Stories", "19:00,20:30")
     return app_env
 
 
 def test_swap_keeps_folders_and_languages_and_moves_the_instagram_accounts(swapped):
     lines = swap_accounts("telugu", "hindi")
     hindi, telugu = get_account("hindi"), get_account("telugu")
-    assert (hindi.username, hindi.language, hindi.user_id) == ("intervalbang.reels", "hi", "2")
-    assert (telugu.username, telugu.language, telugu.user_id) == ("plottwist.theater", "te", "3")
+    assert (hindi.username, hindi.language, hindi.user_id) == ("hindi.stories.demo", "hi", "2")
+    assert (telugu.username, telugu.language, telugu.user_id) == ("telugu.stories.demo", "te", "3")
     assert hindi.access_token == "TOKEN-2" and hindi.publish_times == "18:00,19:30"
-    assert get_account("english").username == "thestoryloop.reels"
-    assert any("intervalbang" in line for line in lines)
+    assert get_account("english").username == "english.stories.demo"
+    assert any("hindi.stories.demo" in line for line in lines)
 
 
 def test_every_video_still_posts_to_the_same_real_account(swapped):
@@ -55,16 +55,16 @@ def test_every_video_still_posts_to_the_same_real_account(swapped):
     telugu_movie = make_series_video(swapped, "Telugu Story")
     set_video_account(telugu_movie, "hindi")
     schedule_clips(hindi_movie)
-    assert account_for_video(hindi_movie).username == "intervalbang.reels"
+    assert account_for_video(hindi_movie).username == "hindi.stories.demo"
     swap_accounts("telugu", "hindi")
-    assert account_for_video(hindi_movie).username == "intervalbang.reels"
-    assert account_for_video(telugu_movie).username == "plottwist.theater"
+    assert account_for_video(hindi_movie).username == "hindi.stories.demo"
+    assert account_for_video(telugu_movie).username == "telugu.stories.demo"
     assert speech_language(hindi_movie) == "hi"  # now heard as Hindi
     with session_scope() as session:
         post_ids = [p.id for p in session.query(ScheduledPost).all()]
         for post in session.query(ScheduledPost).all():
             post.scheduled_at = datetime(2020, 1, 1, tzinfo=UTC)
-    assert set(due_posts(account_key="hindi")) == set(post_ids)  # posted by Interval Bang
+    assert set(due_posts(account_key="hindi")) == set(post_ids)  # posted by Hindi Stories
 
 
 def test_waiting_inbox_files_follow_their_account(swapped):
@@ -91,7 +91,7 @@ def test_swap_command(swapped, capsys):
 
     assert main(["account-swap", "telugu", "hindi"]) == 0
     out = capsys.readouterr().out
-    assert "hindi: now @intervalbang.reels" in out
+    assert "hindi: now @hindi.stories.demo" in out
 
 
 # ------------------------------------------------------------------ redo a video

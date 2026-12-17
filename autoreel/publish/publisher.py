@@ -1,6 +1,7 @@
 """Publish due posts: the background worker runs this every minute."""
 
 import logging
+import os
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -14,6 +15,7 @@ from autoreel.media.probe import probe_video
 from autoreel.media.tools import MediaError, find_tool, run_tool, short_error
 from autoreel.models import (
     Clip,
+    PostClaim,
     PostedComment,
     PostStatus,
     ScheduledPost,
@@ -32,6 +34,9 @@ RETRY_DELAY = timedelta(minutes=15)
 POLL_SECONDS = 30
 MAX_WAIT_SECONDS = 15 * 60
 STALE_AFTER = timedelta(minutes=30)
+# A post that a program that is still running has been on for this long is stuck too
+# (a long YouTube upload on a slow connection can take well over an hour).
+CLAIM_TIMEOUT = timedelta(hours=3)
 
 
 STORY_MAX_SECONDS = 59.0  # Stories posted through the API are limited to about a minute
@@ -281,6 +286,7 @@ def publish_post(
         title = post.title if post else ""
         if not claimed:
             return PublishResult(post_id, title, "skipped", "already being handled")
+        _record_claim(session, post_id)
         from autoreel.relay.handover import is_on_server
 
         if is_on_server(session, post_id):  # the cloud server posts this one
@@ -442,18 +448,44 @@ def late_posts(now: datetime | None = None) -> list[tuple[str, str, datetime, st
     return late
 
 
+def _record_claim(session, post_id: str) -> None:
+    """Remember which program is posting this post right now, and since when."""
+    claim = session.get(PostClaim, post_id) or PostClaim(post_id=post_id)
+    claim.pid = os.getpid()
+    claim.claimed_at = datetime.now(UTC)
+    session.merge(claim)
+
+
+def _as_utc(value: datetime) -> datetime:
+    return value if value.tzinfo else value.replace(tzinfo=UTC)
+
+
+def is_stuck(session, post: ScheduledPost, now: datetime) -> bool:
+    """True for a 'publishing' post that nobody is working on any more.
+
+    A post that another program (the dashboard's worker next to Autopilot, say) is uploading
+    right now is NOT stuck, even if it was due hours ago: putting it back in the queue would
+    post it twice.
+    """
+    claim = session.get(PostClaim, post.id)
+    if claim is None:  # claimed by an older AutoReel: judge by the time it was due
+        return now - _as_utc(post.scheduled_at) > STALE_AFTER
+    if now - _as_utc(claim.claimed_at) > CLAIM_TIMEOUT:
+        return True
+    if claim.pid == os.getpid():
+        return False  # this program: one post at a time, so it is still on it
+    from autoreel.media.locks import pid_alive
+
+    return not pid_alive(claim.pid)  # that program was closed half-way
+
+
 def recover_stale(now: datetime | None = None) -> int:
     """Posts stuck in 'publishing' (laptop closed mid-way) go back to the queue."""
     now = now or datetime.now(UTC)
     count = 0
     with session_scope() as session:
         for post in session.query(ScheduledPost).filter_by(status=PostStatus.PUBLISHING).all():
-            created = (
-                post.scheduled_at
-                if post.scheduled_at.tzinfo
-                else post.scheduled_at.replace(tzinfo=UTC)
-            )
-            if now - created > STALE_AFTER:
+            if is_stuck(session, post, now):
                 post.status = PostStatus.SCHEDULED
                 post.scheduled_at = now
                 post.last_error = "Interrupted earlier; trying again."
@@ -566,6 +598,7 @@ def publish_youtube_post(
         title = post.title if post else ""
         if not claimed:
             return PublishResult(post_id, title, "skipped", "already being handled")
+        _record_claim(session, post_id)
         from autoreel.relay.handover import is_on_server
 
         if is_on_server(session, post_id):

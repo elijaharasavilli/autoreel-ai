@@ -51,7 +51,7 @@ def test_old_single_account_moves_over_as_english(app_env):
         json.dumps(
             {
                 "user_id": "1784",
-                "username": "thestoryloop.reels",
+                "username": "english.stories.demo",
                 "access_token": "EAAx",
                 "saved_at": datetime.now(UTC).isoformat(),
                 "host": "graph.facebook.com",
@@ -60,7 +60,7 @@ def test_old_single_account_moves_over_as_english(app_env):
     )
     accounts = list_accounts()
     assert [(a.key, a.language, a.username) for a in accounts] == [
-        ("english", "en", "thestoryloop.reels")
+        ("english", "en", "english.stories.demo")
     ]
     assert acc.load_account().user_id == "1784"
     assert (app_env.secrets_dir / "accounts.json").exists()

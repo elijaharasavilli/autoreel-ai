@@ -22,8 +22,8 @@ def _pilot(app_env):
 
 
 def test_late_post_is_reported_once_with_the_reason(app_env):
-    add("english", "en", "1", "thestoryloop.reels", "The Story Loop", "18:30")
-    add("hindi", "hi", "2", "intervalbang.reels", "Interval Bang", "19:00")
+    add("english", "en", "1", "english.stories.demo", "English Stories", "18:30")
+    add("hindi", "hi", "2", "hindi.stories.demo", "Hindi Stories", "19:00")
     vid = make_series_video(app_env, "F-Rank Trash")
     set_video_account(vid, "hindi")
     outcomes = schedule_clips(vid)
@@ -36,7 +36,7 @@ def test_late_post_is_reported_once_with_the_reason(app_env):
     pilot.warn_late()
     assert len(bot.sent) == 1
     text = bot.sent[0][1]
-    assert text.startswith("Late: [Interval Bang]") and "Waiting for Part 1" in text
+    assert text.startswith("Late: [Hindi Stories]") and "Waiting for Part 1" in text
     pilot.warn_late()
     assert len(bot.sent) == 1  # told once only
     with session_scope() as session:  # posted: forgotten, nothing more is sent
@@ -56,12 +56,12 @@ def test_on_time_posts_are_not_late(app_env):
 
 
 def test_queue_shows_the_channel(app_env):
-    add("english", "en", "1", "thestoryloop.reels", "The Story Loop", "18:30")
-    add("hindi", "hi", "2", "intervalbang.reels", "Interval Bang", "19:00")
+    add("english", "en", "1", "english.stories.demo", "English Stories", "18:30")
+    add("hindi", "hi", "2", "hindi.stories.demo", "Hindi Stories", "19:00")
     vid = make_series_video(app_env, "Love Ki Century")
     set_video_account(vid, "hindi")
     schedule_clips(vid)
-    assert "[Interval Bang] Love Ki Century" in queue_text()
+    assert "[Hindi Stories] Love Ki Century" in queue_text()
 
 
 def test_publish_page_shows_the_channel_of_each_post(app_env):
@@ -69,12 +69,12 @@ def test_publish_page_shows_the_channel_of_each_post(app_env):
 
     from tests.test_dashboard import APP
 
-    add("english", "en", "1", "thestoryloop.reels", "The Story Loop", "18:30")
-    add("hindi", "hi", "2", "intervalbang.reels", "Interval Bang", "19:00")
+    add("english", "en", "1", "english.stories.demo", "English Stories", "18:30")
+    add("hindi", "hi", "2", "hindi.stories.demo", "Hindi Stories", "19:00")
     vid = make_series_video(app_env, "Love Ki Century")
     set_video_account(vid, "hindi")
     schedule_clips(vid)
     at = AppTest.from_file(APP, default_timeout=60).run()
     at.sidebar.radio[0].set_value("Publish").run()
     assert not at.exception
-    assert any("channel: **Interval Bang (@intervalbang.reels)**" in m.value for m in at.markdown)
+    assert any("channel: **Hindi Stories (@hindi.stories.demo)**" in m.value for m in at.markdown)

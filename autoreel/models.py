@@ -294,6 +294,20 @@ class StoryPost(Base):
     created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utcnow)
 
 
+class PostClaim(Base):
+    """Which program started posting a post, and when (kept separate so old databases still
+    work). Lets a second program tell a post that is being uploaded right now from one that
+    got stuck when the laptop closed half-way."""
+
+    __tablename__ = "post_claims"
+
+    post_id: Mapped[str] = mapped_column(
+        ForeignKey("scheduled_posts.id", ondelete="CASCADE"), primary_key=True
+    )
+    pid: Mapped[int] = mapped_column(default=0)
+    claimed_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utcnow)
+
+
 class Series(Base):
     """A story series made from one full-length video (e.g. "Sand Falling")."""
 

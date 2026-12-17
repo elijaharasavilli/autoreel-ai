@@ -1,158 +1,182 @@
 # AutoReel AI
 
-Turn long videos into script-aware short clips, then publish to Instagram and track analytics.
-Runs fully locally and free: Python, FFmpeg, faster-whisper and Ollama.
-https://github.com/user-attachments/assets/62578654-5e7a-4b63-a7e0-2a7e84b77d3a
-## Why I built it
-Cutting one long video into a Reel series by hand took hours: find good cut points, add subtitles, write captions, make covers and post each part on time. Doing that for three channels in three languages (English, Telugu, Hindi) was not realistic. AutoReel AI does all of it: drop a video in a folder and the parts post themselves, each ending on a cliffhanger.
+[![CI](https://github.com/elijaharasavilli/autoreel-ai/actions/workflows/ci.yml/badge.svg)](https://github.com/elijaharasavilli/autoreel-ai/actions/workflows/ci.yml)
+![Python](https://img.shields.io/badge/python-3.11%20%7C%203.12%20%7C%203.13-blue)
+![License: MIT](https://img.shields.io/badge/license-MIT-green)
 
-## Architecture
+**One long video in, a whole Instagram Reel series out.** AutoReel AI listens to a long video,
+cuts it into parts that each end on a cliffhanger, writes the captions, renders vertical Reels
+with subtitles and covers, and posts them on time by itself. It runs on a normal laptop, with
+local AI, for free.
+
+<!-- Replace the next line with the video: drag the MP4 into GitHub's README editor and keep the link on its own line. -->
+VIDEO_GOES_HERE
+
+## Results
+
+| | |
+|---|---|
+| Channels | 3 Instagram channels in 3 languages (English, Telugu, Hindi), each with its own posting times |
+| Hands on work per video | Send the file to the Telegram bot (or drop it in a folder) and approve the parts. In full mode, not even that |
+| Running cost | ₹0: local models (faster-whisper, Ollama) and a free cloud server |
+| Code | About 14,000 lines of Python, 259 automated tests, CI on Python 3.11 to 3.13 |
+| Always posting | A small cloud server takes over while the laptop sleeps |
+
+## How it works
+
 ```mermaid
 flowchart LR
-  subgraph Frontend
-    D[Streamlit dashboard]
-    TG[Telegram bot]
+  subgraph In [Video in]
+    TG[Telegram bot<br/>up to 2 GB] --> I[Channel inbox]
+    F[Folder drop] --> I
   end
-  subgraph Pipeline [AI and media pipeline]
-    I[Video inbox<br/>3 language folders] --> W[Transcribe<br/>faster-whisper]
-    W --> P[Plan cuts<br/>suspense score + DP]
-    P --> C[Captions<br/>Ollama LLM, JSON]
+  subgraph Pipeline [AI and media pipeline, on the laptop]
+    I --> W[Speech to text<br/>faster-whisper]
+    W --> P[Plan the parts<br/>suspense score + DP]
+    P --> C[Captions<br/>Ollama, JSON schema]
     C --> R[Render<br/>FFmpeg + Pillow covers]
   end
-  subgraph Backend
-    A[Autopilot service<br/>threads, locks]
-    DB[(SQLite<br/>SQLAlchemy)]
+  subgraph Out [Posting]
+    R --> S[Scheduler<br/>per channel times]
+    S --> IG[Instagram Graph API<br/>Reel, Story, comment]
+    S --> CR[Cloud relay<br/>Oracle, SSH, systemd] --> IG
   end
-  R --> A
-  D <--> DB
-  TG <--> A
-  A <--> DB
-  A --> IG[Instagram Graph API<br/>3 accounts]
-  A --> CR[Cloud relay<br/>Linux, SSH, systemd] --> IG
-  IG --> AN[Analytics<br/>pandas] -.feedback.-> C
+  IG --> AN[Analytics] -.best captions teach new ones.-> C
+  D[Streamlit dashboard] <--> DB[(SQLite)]
+  S <--> DB
 ```
+
+1. **A video comes in.** Drop it in a channel's inbox folder, or send it from your phone to the
+   Telegram bot. The bot asks for the channel and the series name with buttons. Videos over
+   20 MB come over Telegram's full connection (MTProto), up to 2 GB.
+2. **It becomes a job.** Once the file stops changing it is checked with FFprobe and saved in the
+   database with its channel, language and series.
+3. **Speech to text.** faster-whisper writes every word with its time, on the CPU. The channel
+   sets the language, so a Hindi channel is always heard as Hindi.
+4. **Planning the parts.** Every sentence gets a suspense score (questions, twists, unfinished
+   moments). Dynamic programming picks the cut points so each part is 1.5 to 3 minutes long and
+   ends on the strongest cliffhanger it can. A long story that arrives as several files keeps
+   one numbering: Part 13 follows Part 12.
+5. **Captions.** A local model on Ollama writes the title, caption and hashtags in the channel's
+   language. Its answer must match a JSON schema, so the code can trust every field. Captions
+   that did well before are used as examples.
+6. **Rendering.** FFmpeg makes a 9:16 video with burned in word by word subtitles and even
+   loudness. Pillow draws a cover from a real frame with the part number.
+7. **Scheduling.** Each channel has its own times. A later part never goes before an earlier one,
+   and every post is claimed in the database before it is sent, so nothing posts twice.
+8. **Posting.** A Cloudflare tunnel opens a public link for a moment, and the Instagram Graph API
+   fetches the video and publishes it, with a Story and a "Part N is out" comment on the previous
+   part. If Instagram can't process it, AutoReel makes the video again and retries once.
+
+While the laptop sleeps, a free Oracle Cloud server posts the next few days of parts. The
+Telegram bot reports every post, warns when one is late and says why, and clean up runs by
+itself after 3 days.
+
+## Tech stack
 
 | Layer | What I used |
 |---|---|
-| Frontend | Streamlit dashboard (laptop or phone over Wi-Fi), Telegram bot (/status, /postnow, /pause) |
-| Backend | Python CLI + Autopilot service (threads, PID locks, idempotent claims), SQLite + SQLAlchemy, pydantic-settings, Windows Task Scheduler |
-| AI and media | faster-whisper (speech to text), suspense scoring + dynamic programming (cut planning), Ollama local LLM with JSON schema (captions in 3 languages), FFmpeg + ASS subtitles, Pillow covers |
-| Integrations | Instagram Graph API (Reels, Stories, comments, insights), Cloudflare tunnel, Telegram Bot API |
-| Cloud | Stdlib-only relay server on Linux (SSH/SCP, systemd) so posting continues while the laptop sleeps |
-| Quality | pytest test suite, ruff, Git |
+| Frontend | Streamlit dashboard (laptop or phone over Wi-Fi), Telegram bot with buttons |
+| Backend | Python, SQLite + SQLAlchemy, pydantic-settings, a background Autopilot service with threads and locks, Windows Task Scheduler |
+| AI and media | faster-whisper, suspense scoring + dynamic programming, Ollama local LLM with JSON schema output, FFmpeg + ASS subtitles, Pillow |
+| Integrations | Instagram Graph API (Reels, Stories, comments, insights), YouTube Data API, Telegram Bot API + MTProto (Telethon), Cloudflare tunnel |
+| Cloud | A relay server with only the standard library, on Linux (SSH, systemd) |
+| Quality | pytest (259 tests), ruff, GitHub Actions on Python 3.11, 3.12 and 3.13 |
 
-**Skills:** Python, system design, AI integration (speech to text, LLM prompting with JSON), algorithms (dynamic programming), video processing, REST APIs and OAuth tokens, concurrency and locking, SQL databases, testing, Linux/SSH/systemd, debugging, multilingual text (Telugu, Hindi).
+## Quick start (Windows)
 
-## Status
-- [x] Phase 1: project setup, config, database, logging, environment check
-- [x] Phase 2: video ingest, FFprobe validation, audio extraction
-- [x] Phase 3: transcription (faster-whisper) with resume, cache, SRT/VTT/TXT/JSON
-- [x] Phase 4: script-aware clip planning (3 modes, explainable scores, local LLM titles)
-- [x] Phase 5: rendering (9:16 blur/crop/fit, word-highlight subtitles, hook overlay, loudness, quality checks)
-- [x] Phase 6: Streamlit dashboard (add videos, background tasks, review/edit/approve clips, preview renders)
-- [x] Phase 7: grounded Instagram captions, hashtag filtering, review flags, editable post text
-- [x] Phase 8: scheduled Instagram publishing (queue, worker, retries, duplicate protection, temporary public link)
-- [x] Phase 9: Instagram insights collection, analytics dashboard, evidence-based suggestions
-- [x] Several Instagram accounts (English, Telugu, Hindi): own language, times and limits (docs/ACCOUNTS.md)
-- [x] Cloud server: posts while the laptop sleeps or is off (docs/CLOUD_SETUP.md)
-- [x] YouTube channels (English, Telugu, Hindi): 18-22 minute parts in the original shape, own folders, times and limits, posted from the laptop or the cloud server (docs/YOUTUBE.md)
-- [x] Telegram /delete + /confirm: take a Reel off Instagram, keep it as a draft, /postdraft to repost
-- [x] Telegram /postnow: post the next part right away (others keep their times)
-- [x] Interrupted videos continue automatically after a restart; one job per video
-- [x] Own-subtitle detection (no OCR): videos that already have subtitles don't get a second set
-- [x] Learns from analytics: best captions become examples, measured lessons guide new captions
-- [x] Delete videos (files only or everything), full video auto-deleted 3 days after its last part
-- [x] Series: 'Sand Falling • Part N' on covers/captions, #SeriesHashtag, series take turns (2 posts/day each), strict part order, 'Part N is out' comments, render-just-in-time, delete posted clips after 3 days
-- [x] Suspense splitting: story parts of 1.5-3 min that end on cliffhangers (explainable suspense score)
-- [x] Stories: every Reel is also posted as a Story (clips over 59 s get a trimmed Story copy)
-- [x] Covers: auto-generated Reel cover images (real frame + big title + part badge)
-- [x] Autopilot: starts with Windows, inbox folder automation, Telegram control, weekly reports
-- [x] Send videos to the Telegram bot (up to 2 GB): pick the channel and series with buttons, it lands in the right inbox (docs/TELEGRAM_UPLOAD.md)
-- [x] A story in several videos: the same series name goes on numbering (Part 13 after Part 12) and keeps the order
-- [x] Late-post alerts on Telegram (with the reason), channel name on every waiting post, one automatic retry when Instagram can't process a video
-- [x] `account-swap` for two channels saved the wrong way round, `redo-video` for a video heard in the wrong language
+You need [Python 3.11 to 3.13](https://www.python.org/downloads/), [FFmpeg](https://ffmpeg.org/download.html)
+and [Ollama](https://ollama.com) on the PATH.
 
-## Setup (Windows PowerShell)
 ```powershell
-cd E:\Projects\autoreel-ai
+# 1. Get the code
+git clone https://github.com/elijaharasavilli/autoreel-ai.git
+cd autoreel-ai
+
+# 2. Install
+py -3.13 -m venv .venv
 .\.venv\Scripts\Activate.ps1
 pip install -r requirements.txt
+ollama pull qwen3.5:2b
+
+# 3. Settings: open .env and fill in what you use (every setting is explained inside)
 Copy-Item .env.example .env
+
+# 4. Check everything is ready, then run the tests
 python -m autoreel.doctor
-pytest
-```
+python -m pytest -q
 
-## Autopilot (hands-free)
-See docs/AUTOPILOT.md: drop videos into `data\inbox`, control everything from Telegram.
-
-## Dashboard
-```powershell
+# 5. Open the dashboard, or let Autopilot run everything
 python -m streamlit run autoreel/dashboard/app.py
+python -m autoreel.cli autopilot
 ```
-Opens in your browser at http://localhost:8501.
+
+Then connect your accounts: [Instagram](docs/INSTAGRAM_SETUP.md),
+[several channels](docs/ACCOUNTS.md), [Telegram bot](docs/AUTOPILOT.md),
+[videos from Telegram](docs/TELEGRAM_UPLOAD.md), [cloud server](docs/CLOUD_SETUP.md) and
+[YouTube](docs/YOUTUBE.md). To start Autopilot with Windows:
+`powershell -ExecutionPolicy Bypass -File scripts\install_autostart.ps1`
+
+## What I learned
+
+- **Where you cut matters more than the editing.** The first planner cut at calm topic changes,
+  so parts ended flat. Scoring every sentence for suspense and letting dynamic programming end
+  each part on the strongest cliffhanger gives people a reason to open the next part.
+- **Local AI needs guard rails.** A small model on a laptop writes good captions, but it can
+  drift from the format. Asking for a JSON schema and checking every field made it reliable.
+- **Posting is a distributed system.** A laptop, a cloud server, a dashboard and a background
+  worker can all touch the same post. Claiming a post in the database before posting, and
+  telling a busy post from a stuck one, is what stopped double posts.
+- **One wrong setting spreads.** Two channels saved the wrong way round meant a Hindi video was
+  transcribed as Telugu and posted on the wrong channel. Now the language comes from the channel,
+  `account-swap` fixes a mix up without losing any post, and `redo-video` remakes the parts.
+- **Things fail when nobody is watching.** Instagram sometimes can't process a video, the
+  internet drops, the laptop sleeps. Retries, late alerts with the reason, and a server that
+  takes over made it something I can leave running.
 
 ## Command line
-```powershell
-python -m autoreel.cli probe "E:\Videos\talk.mp4"           # check a video
-python -m autoreel.cli ingest "E:\Videos\talk.mp4" --mode hybrid
-python -m autoreel.cli list                                  # see videos and jobs
-python -m autoreel.cli extract-audio <video_id>              # 16 kHz mono WAV
-python -m autoreel.cli transcribe <video_id>                 # speech to text
-python -m autoreel.cli transcript <video_id>                 # show sentences
-python -m autoreel.cli plan <video_id> --mode hybrid         # plan clips
-python -m autoreel.cli clips <video_id> --details            # review the plan
-python -m autoreel.cli clip-status <clip_id> approved        # approve / reject
-python -m autoreel.cli render <video_id>                     # render approved clips
-python -m autoreel.cli render <video_id> --all --theme boxed # render every clip
-python -m autoreel.cli process <video_id>                    # transcribe + plan
-python -m autoreel.cli captions <video_id>                   # Instagram captions
-python -m autoreel.cli post-text <clip_id>                   # final caption text
-python -m autoreel.cli ig-connect                            # connect Instagram (see docs/INSTAGRAM_SETUP.md)
-python -m autoreel.cli schedule <video_id>                   # queue ready clips
-python -m autoreel.cli queue                                 # see the queue
-python -m autoreel.cli worker                                # post on schedule + collect stats
-python -m autoreel.cli analytics-collect                     # fetch Reel numbers now
-python -m autoreel.cli analytics                             # performance + suggestions
-python -m autoreel.cli autopilot                             # everything, automatically
-python -m autoreel.cli cover <clip_id>                       # remake a cover image
-python -m autoreel.cli series <video_id> Sand Falling        # set the series name
-python -m autoreel.cli render-upcoming                       # render parts due soon
-python -m autoreel.cli cleanup                               # delete old posted clips
-python -m autoreel.cli repost <post_id>                      # post again a deleted Reel
-python -m autoreel.cli post-next [series word]               # post the next part soon
-python -m autoreel.cli telegram-test                         # check Telegram
-python -m autoreel.cli accounts                              # your Instagram accounts
-python -m autoreel.cli account-add telugu --ig-id ID --language te
-python -m autoreel.cli relay-setup / relay-sync / relay-status   # cloud server
-python -m autoreel.cli delete-video <video_id>               # free space (stats kept)
-python -m autoreel.cli telegram-setup                        # connect your Telegram bot
-python -m autoreel.cli weekly-report                         # weekly summary now
-```
-Modes: `sequential` (story parts), `highlights` (best moments), `hybrid` (both).
+
+Everything the dashboard does also works from the terminal:
+`python -m autoreel.cli <command>`. The main ones:
+
+| Command | What it does |
+|---|---|
+| `autopilot` | Run everything: inbox, posting, Telegram, reports |
+| `ingest <file>` / `process <video_id>` | Add a video, then transcribe and plan it |
+| `clips <video_id> --details` | Review the planned parts and their scores |
+| `render <video_id>` / `captions <video_id>` | Make the Reels and their captions |
+| `schedule <video_id>` / `queue` | Put parts in the queue and see it |
+| `series <video_id> <name>` | Set the series name |
+| `accounts` / `account-add` / `account-swap` | Manage channels |
+| `redo-video <video_id or series word>` | Make a video's parts again (e.g. heard in the wrong language) |
+| `relay-setup` / `relay-status` | Connect and check the cloud server |
+| `analytics` | Performance and suggestions |
+| `cleanup` / `delete-video <video_id>` | Free disk space (stats are kept) |
+
+`python -m autoreel.cli --help` lists all of them.
 
 ## Project structure
+
 ```
 autoreel/
-  config.py         settings from .env
-  database.py       SQLite engine and sessions
-  models.py         Video and Job tables
-  logging_setup.py  console + file logging
-  doctor.py         environment check
-  cli.py            command line interface
-  ingest.py         validate, copy and register videos
-  media/            FFprobe metadata and audio extraction
-  transcription/    faster-whisper engine, sentences, exports
-  jobs.py           job status updates
-  planning/         topic boundaries, Mode A/B/C clip selection, scoring
-  llm/              local Ollama client (titles, embeddings)
-  render/           FFmpeg vertical rendering, ASS subtitles, output checks
-  dashboard/        Streamlit app and background task runner
-  captions/         grounded captions, hashtag checks, post text
-  publish/          Instagram client, scheduler, worker, temporary public link
-  analytics/        insights snapshots, report, recommendations
-  automation/       autopilot loops, inbox pipeline, Telegram bot, weekly report
-  series/           series names, hashtags, colors
-scripts/            Windows auto-start install/uninstall
-tests/              pytest tests
-data/               videos, database, logs (not committed)
+  cli.py, config.py, database.py, models.py, doctor.py
+  automation/     Autopilot loops, inbox pipeline, Telegram bot and video drop, weekly report
+  transcription/  faster-whisper engine, sentences, SRT/VTT/JSON export
+  planning/       suspense scoring, topic boundaries, dynamic programming cut planner
+  llm/            Ollama client (captions, embeddings)
+  captions/       grounded captions, hashtags, language rules
+  render/         FFmpeg vertical render, ASS subtitles, covers
+  publish/        Instagram and YouTube clients, scheduler, publisher, tunnel, accounts
+  relay/          cloud server, handover over SSH
+  series/         series names, numbering across files
+  analytics/      insights, reports, learning from the best posts
+  dashboard/      Streamlit app
+  media/          FFprobe, audio, locks, clean up
+docs/             setup guides
+scripts/          Windows auto start, cloud server install
+tests/            259 pytest tests
 ```
+
+## License
+
+[MIT](LICENSE). Made by Elijah Arasavilli.

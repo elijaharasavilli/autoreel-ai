@@ -491,3 +491,58 @@ def test_story_can_be_turned_off(ready_video, monkeypatch):
     result = publish_post(post_id, fake, "ig1", local_urls_for, sleep=lambda s: None)
     assert result.story is None and len(fake.published) == 1
     get_settings.cache_clear()
+
+
+# ------------------------------------------------------------------ stuck or busy
+def _claimed(post_id, pid, claimed_ago):
+    from autoreel.models import PostClaim
+
+    with session_scope() as session:
+        post = session.get(ScheduledPost, post_id)
+        post.status = PostStatus.PUBLISHING
+        post.scheduled_at = datetime.now(UTC) - timedelta(hours=2)  # it was due long ago
+        session.merge(
+            PostClaim(post_id=post_id, pid=pid, claimed_at=datetime.now(UTC) - claimed_ago)
+        )
+
+
+def test_post_another_program_is_uploading_is_left_alone(ready_video):
+    """Autopilot and the dashboard's worker both running: the second one must not put a
+    late post that the first is uploading right now back in the queue (it would post twice)."""
+    import os
+
+    post_id = _one_post(ready_video)
+    _claimed(post_id, os.getppid(), timedelta(minutes=40))  # a program that is still running
+    assert recover_stale() == 0
+    assert [p.status for p in list_queue()][0] == PostStatus.PUBLISHING
+
+
+def test_post_of_a_closed_program_goes_back_to_the_queue(ready_video, monkeypatch):
+    from autoreel.media import locks
+
+    post_id = _one_post(ready_video)
+    _claimed(post_id, 999_999, timedelta(minutes=1))
+    monkeypatch.setattr(locks, "pid_alive", lambda pid: False)
+    assert recover_stale() == 1
+    assert [p.status for p in list_queue()][0] == PostStatus.SCHEDULED
+
+
+def test_post_busy_for_hours_counts_as_stuck(ready_video):
+    import os
+
+    post_id = _one_post(ready_video)
+    _claimed(post_id, os.getppid(), timedelta(hours=4))
+    assert recover_stale() == 1
+
+
+def test_publishing_records_who_claimed_the_post(ready_video):
+    import os
+
+    from autoreel.models import PostClaim
+
+    post_id = _one_post(ready_video)
+    result = publish_post(post_id, FakeInstagram(), "ig1", local_urls_for, sleep=lambda s: None)
+    assert result.status == "published"
+    with session_scope() as session:
+        claim = session.get(PostClaim, post_id)
+        assert claim is not None and claim.pid == os.getpid()

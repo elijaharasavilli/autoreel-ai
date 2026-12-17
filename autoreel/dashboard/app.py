@@ -658,6 +658,8 @@ def page_publish() -> None:
             if st.button("Stop worker"):
                 runner.stop(WORKER_KEY)
                 st.rerun()
+        elif autopilot_alive():
+            st.info("Autopilot is running and already posts on time, so no worker is needed.")
         else:
             if st.button("Start worker", type="primary", disabled=account is None):
                 start_task(WORKER_KEY, "Publishing worker", ["worker"])
@@ -844,17 +846,25 @@ def page_analytics() -> None:
 
 
 # ---------------------------------------------------------------- Overview
+def autopilot_alive(state: dict | None = None, within_seconds: float = 120) -> bool:
+    """Autopilot writes a heartbeat about every 20 seconds while it runs."""
+    beat = (state if state is not None else load_state()).get("heartbeat")
+    if not beat:
+        return False
+    from datetime import UTC, datetime
+
+    try:
+        age = (datetime.now(UTC) - datetime.fromisoformat(beat)).total_seconds()
+    except ValueError:
+        return False
+    return age < within_seconds
+
+
 def autopilot_panel() -> None:
     state = load_state()
     with st.container(border=True):
         st.subheader("Autopilot")
-        beat = state.get("heartbeat")
-        alive = False
-        if beat:
-            from datetime import UTC, datetime
-
-            age = (datetime.now(UTC) - datetime.fromisoformat(beat)).total_seconds()
-            alive = age < 120
+        alive = autopilot_alive(state)
         if state.get("paused"):
             st.warning("Paused")
         elif alive:

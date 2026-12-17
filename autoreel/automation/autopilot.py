@@ -383,29 +383,43 @@ class Autopilot:
             except Exception as exc:  # never stop because of one problem
                 log.exception("Autopilot error")
                 self.print(f"[ERROR] {exc}")
-            self.poll_telegram(wait=20)
+            try:
+                self.poll_telegram(wait=20)
+            except Exception as exc:  # e.g. no internet for a moment
+                log.exception("Telegram polling failed")
+                self.print(f"[TELEGRAM] {exc}")
+                self.stop_event.wait(20)
 
     # --------------------------------------------------------------- heavy job
     def inbox_loop(self) -> None:
         while not self.stop_event.is_set():
-            if not is_paused(self.settings):
-                for video_id, info in interrupted_videos(self.settings):
-                    name = info.get("file", video_id)
-                    self.print(f"[INBOX] continuing {name} (it was interrupted)")
-                    self.notify.send(f"Continuing {name}: it was stopped half-way earlier.")
-                    result = continue_video(video_id, name, info.get("note", ""), self.settings)
-                    status = "Done" if result.ok else "Problem"
-                    self.print(f"[INBOX] {status}: {name}: {result.message}")
-                    self.notify.send(f"{status}: {name}\n{result.message}")
-                for path in find_new_videos(self.settings):
-                    self.print(f"[INBOX] processing {path.name} (this can take a while)")
-                    self.notify.send(f"New video found: {path.name}. Processing started.")
-                    result = process_video_file(path, self.settings)
-                    status = "Done" if result.ok else "Problem"
-                    self.print(f"[INBOX] {status}: {path.name}: {result.message}")
-                    self.notify.send(f"{status}: {path.name}\n{result.message}")
-                self.housekeeping()
+            try:
+                self.inbox_round()
+            except Exception as exc:  # a full disk or a locked file must not stop the inbox
+                log.exception("Inbox round failed")
+                self.print(f"[INBOX] problem (trying again in a minute): {exc}")
             self.stop_event.wait(INBOX_EVERY)
+
+    def inbox_round(self) -> None:
+        """New and interrupted videos, then rendering ahead and the daily clean-up."""
+        if is_paused(self.settings):
+            return
+        for video_id, info in interrupted_videos(self.settings):
+            name = info.get("file", video_id)
+            self.print(f"[INBOX] continuing {name} (it was interrupted)")
+            self.notify.send(f"Continuing {name}: it was stopped half-way earlier.")
+            result = continue_video(video_id, name, info.get("note", ""), self.settings)
+            status = "Done" if result.ok else "Problem"
+            self.print(f"[INBOX] {status}: {name}: {result.message}")
+            self.notify.send(f"{status}: {name}\n{result.message}")
+        for path in find_new_videos(self.settings):
+            self.print(f"[INBOX] processing {path.name} (this can take a while)")
+            self.notify.send(f"New video found: {path.name}. Processing started.")
+            result = process_video_file(path, self.settings)
+            status = "Done" if result.ok else "Problem"
+            self.print(f"[INBOX] {status}: {path.name}: {result.message}")
+            self.notify.send(f"{status}: {path.name}\n{result.message}")
+        self.housekeeping()
 
     def housekeeping(self) -> None:
         """Render parts due soon (every 10 min) and delete old posted clips (once a day)."""

@@ -65,7 +65,7 @@ def add_instagram(settings=None):
 
 def add_youtube(key="yt-telugu", language="te", settings=None, **kw):
     account = Account(
-        "UC123", "intervalbang", "REFRESH", datetime.now(UTC), host="youtube", key=key,
+        "UC123", "hindistoriesdemo", "REFRESH", datetime.now(UTC), host="youtube", key=key,
         label="Telugu YouTube", language=language, platform="youtube", publish_times="18:30",
         max_per_day=1, per_series_per_day=1, clip_min_seconds=1080, clip_preferred_seconds=1200,
         clip_max_seconds=1320, layout="original", **kw,
@@ -194,7 +194,7 @@ def test_connecting_a_channel_saves_long_parts_and_original_shape(app_env, monke
             assert (client_id, secret, refresh) == ("cid", "csecret", "R1")
 
         def my_channel(self):
-            return {"id": "UCabc", "title": "Interval Bang", "handle": "intervalbang"}
+            return {"id": "UCabc", "title": "Hindi Stories", "handle": "hindistoriesdemo"}
 
     account = connect_youtube(
         "yt-telugu", "Telugu YouTube", "te",
@@ -204,7 +204,7 @@ def test_connecting_a_channel_saves_long_parts_and_original_shape(app_env, monke
     assert saved.is_youtube and saved.user_id == "UCabc" and saved.access_token == "R1"
     assert (saved.clip_min_seconds, saved.clip_max_seconds) == (1080, 1320)
     assert saved.layout == "original" and saved.max_per_day == 1
-    assert account.extra["channel_title"] == "Interval Bang"
+    assert account.extra["channel_title"] == "Hindi Stories"
     assert [a.key for a in instagram_accounts()] == ["english"]  # Instagram stays the default
     assert [a.key for a in youtube_accounts()] == ["yt-telugu"]
     with pytest.raises(InstagramError, match="YouTube channel"):

@@ -7,7 +7,7 @@ The laptop must be on (Autopilot running), like for everything else.
 
 1. In Telegram, open your bot, tap 📎 → **File** and pick the video.
    (Sending it as a **File** keeps the full quality; as a normal video Telegram shrinks it.)
-2. The bot asks **which channel** (buttons: The Story Loop, Interval Bang, ...).
+2. The bot asks **which channel** (buttons: English Stories, Hindi Stories, ...).
 3. The bot asks **the series name**:
    - tap one of your recent series to add the **next part** of it (the numbering goes on:
      if the first video ended at Part 12, this one starts at Part 13), or
