@@ -503,6 +503,54 @@ def cmd_youtube_connect(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_account_swap(args: argparse.Namespace) -> int:
+    from autoreel.publish.account import swap_accounts
+    from autoreel.relay.handover import relay_enabled
+
+    try:
+        lines = swap_accounts(args.first.lower(), args.second.lower())
+    except InstagramError as exc:
+        print(f"[ERROR] {exc}")
+        return 1
+    for line in lines:
+        print(line)
+    settings = get_settings()
+    if relay_enabled(settings):
+        from autoreel.relay.handover import handover, push_config
+
+        try:
+            push_config(settings)
+            sent = handover(settings)
+            print(f"Cloud server updated ({len(sent.updated)} waiting part(s) re-sent).")
+        except Exception as exc:
+            print(f"[WARN] Could not reach the cloud server now ({exc}).")
+            print("       Run later: python -m autoreel.cli relay-setup")
+    print("Done. Check with: python -m autoreel.cli accounts")
+    return 0
+
+
+def cmd_redo_video(args: argparse.Namespace) -> int:
+    from autoreel.automation.pipeline import find_videos, redo_video
+
+    found = find_videos(args.video)
+    if not found:
+        print(f"[ERROR] No video matches '{args.video}'. See: python -m autoreel.cli list")
+        return 1
+    if len(found) > 1 and not args.all:
+        print(f"{len(found)} videos match '{args.video}':")
+        for vid, name in found:
+            print(f"  {vid}  {name}")
+        print("Use the ID of one, or add --all to redo every one of them (oldest first).")
+        return 1
+    worst = 0
+    for vid, name in found:
+        print(f"Redoing {name} ({vid}): listening again, planning, captions... (takes a while)")
+        result = redo_video(vid)
+        print(("[OK] " if result.ok else "[ERROR] ") + result.message)
+        worst = worst or (0 if result.ok else 1)
+    return worst
+
+
 def cmd_account_remove(args: argparse.Namespace) -> int:
     from autoreel.publish.account import get_account, remove_account
 
@@ -922,6 +970,14 @@ def cmd_telegram_test(args: argparse.Namespace) -> int:
     return 0 if ok else 1
 
 
+def cmd_telegram_bigfiles(args: argparse.Namespace) -> int:
+    from autoreel.automation.upload import check_big_files
+
+    ok, message = check_big_files()
+    print(("[OK] " if ok else "[PROBLEM] ") + message)
+    return 0 if ok else 1
+
+
 def cmd_post_now_next(args: argparse.Namespace) -> int:
     from autoreel.publish.scheduler import post_next_now
 
@@ -1106,6 +1162,20 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-minutes", type=float, default=0, help="longest part (default 22)")
     p.set_defaults(func=cmd_youtube_connect)
 
+    p = sub.add_parser(
+        "account-swap", help="fix two accounts saved the wrong way round (keeps every post)"
+    )
+    p.add_argument("first")
+    p.add_argument("second")
+    p.set_defaults(func=cmd_account_swap)
+
+    p = sub.add_parser(
+        "redo-video", help="make a video's parts again (e.g. it was heard in the wrong language)"
+    )
+    p.add_argument("video", help="video ID, or a word of its series name")
+    p.add_argument("--all", action="store_true", help="redo every matching video")
+    p.set_defaults(func=cmd_redo_video)
+
     p = sub.add_parser("account-remove", help="forget an Instagram account or YouTube channel")
     p.add_argument("key")
     p.set_defaults(func=cmd_account_remove)
@@ -1160,6 +1230,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("telegram-test", help="check Telegram and send a test message")
     p.set_defaults(func=cmd_telegram_test)
+
+    p = sub.add_parser(
+        "telegram-bigfiles", help="check the setup for sending videos over 20 MB to the bot"
+    )
+    p.set_defaults(func=cmd_telegram_bigfiles)
 
     p = sub.add_parser("post-next", help="post the next waiting part soon (Autopilot posts it)")
     p.add_argument("series", nargs="*", help="any word of the series name, e.g. weak")

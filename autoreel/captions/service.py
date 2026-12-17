@@ -74,7 +74,7 @@ def generate_captions(
         if clips:
             plan_id = clips[0].plan_id
             all_parts = session.query(Clip).filter_by(plan_id=plan_id, kind="sequential").all()
-            total_parts = len(all_parts)
+            total_parts = max((c.part_number or 0 for c in all_parts), default=0)
             summaries = {c.part_number: c.summary for c in all_parts if c.part_number}
     series = get_series(video_id)
     from autoreel.captions.locale import follow_next, the_end

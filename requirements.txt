@@ -6,6 +6,10 @@ SQLAlchemy>=2.0.30
 # Phase 3: speech-to-text (runs locally on CPU)
 faster-whisper>=1.1
 
+# Videos sent to the Telegram bot (over 20 MB): Telegram's full connection + fast decryption
+telethon>=1.40
+cryptg>=0.5
+
 # Phase 6: dashboard
 streamlit>=1.37
 pandas>=2.0

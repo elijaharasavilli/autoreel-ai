@@ -41,6 +41,62 @@ class TelegramBot:
             raise TelegramError(result.get("description", "Telegram error"))
         return result["result"]
 
+    def send_message(
+        self, chat_id: str | int, text: str, buttons: list[list[tuple[str, str]]] | None = None
+    ) -> int | None:
+        """One message (with tap buttons, if given). Returns its message ID."""
+        params: dict[str, Any] = {
+            "chat_id": chat_id,
+            "text": text[:MAX_MESSAGE],
+            "disable_web_page_preview": "true",
+        }
+        if buttons:
+            params["reply_markup"] = _keyboard(buttons)
+        result = self._call("sendMessage", params)
+        return result.get("message_id") if isinstance(result, dict) else None
+
+    def edit_message(
+        self,
+        chat_id: str | int,
+        message_id: int,
+        text: str,
+        buttons: list[list[tuple[str, str]]] | None = None,
+    ) -> None:
+        params: dict[str, Any] = {
+            "chat_id": chat_id,
+            "message_id": message_id,
+            "text": text[:MAX_MESSAGE],
+            "disable_web_page_preview": "true",
+        }
+        if buttons:
+            params["reply_markup"] = _keyboard(buttons)
+        try:
+            self._call("editMessageText", params)
+        except TelegramError as exc:
+            if "not modified" not in str(exc).lower():
+                raise
+
+    def answer_callback(self, callback_id: str, text: str = "") -> None:
+        self._call("answerCallbackQuery", {"callback_query_id": callback_id, "text": text[:190]})
+
+    def get_file_path(self, file_id: str) -> str:
+        return self._call("getFile", {"file_id": file_id})["file_path"]
+
+    def download_file(self, file_path: str, target, on_progress=None) -> None:
+        """Download a file of up to 20 MB (the Bot API limit) to `target`."""
+        url = f"{self.base.replace('/bot', '/file/bot', 1)}/{file_path}"
+        try:
+            with urllib.request.urlopen(url, timeout=120) as response, open(target, "wb") as out:
+                total = int(response.headers.get("Content-Length") or 0)
+                done = 0
+                while chunk := response.read(1024 * 1024):
+                    out.write(chunk)
+                    done += len(chunk)
+                    if on_progress and total:
+                        on_progress(done, total)
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            raise TelegramError(f"Download from Telegram failed: {exc}") from exc
+
     def send(self, chat_id: str | int, text: str) -> None:
         for start in range(0, max(len(text), 1), MAX_MESSAGE):
             self._call(
@@ -53,10 +109,19 @@ class TelegramBot:
             )
 
     def updates(self, offset: int | None, wait: int = 20) -> list[dict[str, Any]]:
-        params: dict[str, Any] = {"timeout": wait, "allowed_updates": '["message"]'}
+        params: dict[str, Any] = {
+            "timeout": wait,
+            "allowed_updates": '["message", "callback_query"]',
+        }
         if offset is not None:
             params["offset"] = offset
         return self._call("getUpdates", params, timeout=wait + 10)
+
+
+def _keyboard(buttons: list[list[tuple[str, str]]]) -> str:
+    """Tap buttons under a message: rows of (label, data)."""
+    rows = [[{"text": label, "callback_data": data[:64]} for label, data in row] for row in buttons]
+    return json.dumps({"inline_keyboard": rows})
 
 
 def _secrets_path(settings: Settings):

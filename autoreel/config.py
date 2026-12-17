@@ -90,6 +90,10 @@ class Settings(BaseSettings):
     weekly_report_day: str = "sunday"
     weekly_report_time: str = "20:00"
     telegram_bot_token: str = ""  # from @BotFather; keep secret like the Instagram token
+    # Videos sent to the bot: up to 20 MB works as is. Bigger videos (up to 2 GB) need these
+    # two values from my.telegram.org (see docs/TELEGRAM_UPLOAD.md). Keep them secret.
+    telegram_api_id: str = ""  # digits only, e.g. 1234567
+    telegram_api_hash: str = ""
 
     # Cloud server (optional): posts even when this laptop is asleep or off
     relay_host: str = ""  # e.g. ubuntu@140.238.10.20 ; empty = no cloud server

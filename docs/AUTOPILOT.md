@@ -19,6 +19,10 @@ Windows to keep running with the lid closed while plugged in.
 Commands: `/status`, `/queue`, `/stats`, `/report`, `/pause`, `/resume`, `/help`.
 The bot only answers your own chat.
 
+Send a video to the bot (as a File) to add it: it asks the channel and the series name
+(docs/TELEGRAM_UPLOAD.md). The bot also tells you when a part is 30+ minutes late, and why
+(for example "Waiting for Part 24 to be posted first").
+
 ## 2. Start automatically with Windows
 From the project folder (with nothing else of AutoReel running):
 

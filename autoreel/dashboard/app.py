@@ -689,8 +689,13 @@ def page_publish() -> None:
     posts = list_queue()
     if not posts:
         st.caption("Nothing scheduled yet.")
+    from autoreel.publish.account import list_accounts, post_account_keys
+
+    channels = {a.key: f"{a.name} (@{a.username})" for a in list_accounts()}
+    post_keys = post_account_keys() if len(channels) > 1 else {}
     for post in posts:
         when = as_local(post.published_at or post.scheduled_at)
+        channel = channels.get(post_keys.get(post.video_id, ""), "")
         icon = {
             "published": "\u2705",
             "failed": "\u26a0\ufe0f",
@@ -700,7 +705,8 @@ def page_publish() -> None:
         with st.container(border=True):
             st.markdown(
                 f"**{icon} {when:%a %d %b, %H:%M}** \u00b7 {post.title}  \n"
-                f"status: **{post.status.value.upper()}**"
+                + (f"channel: **{channel}** \u00b7 " if channel else "")
+                + f"status: **{post.status.value.upper()}**"
             )
             if post.permalink:
                 st.markdown(f"[Open on Instagram]({post.permalink})")

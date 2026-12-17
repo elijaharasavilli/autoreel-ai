@@ -133,11 +133,9 @@ def previous_part_post(clip_id: str) -> tuple[ScheduledPost | None, Clip | None]
             or clip.part_number < 2
         ):
             return None, clip
-        previous_clip = (
-            session.query(Clip)
-            .filter_by(plan_id=clip.plan_id, kind="sequential", part_number=clip.part_number - 1)
-            .first()
-        )
+        from autoreel.series.service import previous_chain_clip
+
+        previous_clip = previous_chain_clip(session, clip)
         if previous_clip is None:
             return None, clip
         post = (
@@ -156,10 +154,12 @@ def waiting_for_part(post_id: str) -> str | None:
         clip = session.get(Clip, post.clip_id) if post else None
         if clip is None or clip.kind != "sequential" or not clip.part_number:
             return None
+        from autoreel.series.service import chain_plan_ids
+
         earlier = (
             session.query(Clip)
             .filter(
-                Clip.plan_id == clip.plan_id,
+                Clip.plan_id.in_(chain_plan_ids(session, clip)),
                 Clip.kind == "sequential",
                 Clip.part_number < clip.part_number,
             )
@@ -242,7 +242,11 @@ def _wait_until_ready(client, container_id: str, sleep, poll_seconds, max_wait) 
         if code in ("FINISHED", "PUBLISHED"):
             return
         if code in ("ERROR", "EXPIRED"):
-            raise InstagramError(f"Instagram could not process the video ({code}: {detail})")
+            error = InstagramError(
+                f"Instagram could not process the video ({code}: {detail})", transient=True
+            )
+            error.processing = True  # often a hiccup on Instagram's side: try once more
+            raise error
         if waited >= max_wait:
             raise InstagramError("Instagram is still processing the video.", transient=True)
         sleep(poll_seconds)
@@ -362,13 +366,21 @@ def publish_post(
         )
     except Exception as exc:  # decide: try again later, or give up
         transient = getattr(exc, "transient", False) or not isinstance(exc, InstagramError)
+        processing = getattr(exc, "processing", False)
+        if processing and attempts > 0:
+            transient = False  # Instagram refused the same video twice: needs a look
         message = str(exc)[:1000]
         if transient and attempts + 1 < MAX_ATTEMPTS:
+            fields = {}
+            if processing:  # make the video file again before the next try
+                fields["video_path"] = ""
+                message = f"{message} Trying once more with a freshly made video."
             _update(
                 post_id,
                 status=PostStatus.SCHEDULED,
                 scheduled_at=datetime.now(UTC) + RETRY_DELAY * (attempts + 1),
                 last_error=message,
+                **fields,
             )
             return PublishResult(post_id, title, "retry", message)
         _update(post_id, status=PostStatus.FAILED, last_error=message)
@@ -399,6 +411,35 @@ def due_posts(now: datetime | None = None, account_key: str | None = None) -> li
             if p.id not in on_server
             and (account_key is None or keys.get(p.video_id, account_key) == account_key)
         ]
+
+
+LATE_AFTER = timedelta(minutes=30)
+
+
+def late_posts(now: datetime | None = None) -> list[tuple[str, str, datetime, str]]:
+    """Laptop posts still waiting 30+ minutes after their time: (id, title, due, why)."""
+    from autoreel.relay.handover import posts_on_server
+
+    now = now or datetime.now(UTC)
+    on_server = posts_on_server()
+    late = []
+    with session_scope() as session:
+        for post in (
+            session.query(ScheduledPost)
+            .filter(ScheduledPost.status == PostStatus.SCHEDULED)
+            .order_by(ScheduledPost.scheduled_at)
+            .all()
+        ):
+            due = (
+                post.scheduled_at
+                if post.scheduled_at.tzinfo
+                else post.scheduled_at.replace(tzinfo=UTC)
+            )
+            if post.id in on_server or now - due < LATE_AFTER:
+                continue
+            why = post.last_error or "the laptop was off, asleep or offline at that time"
+            late.append((post.id, post.title, due, why))
+    return late
 
 
 def recover_stale(now: datetime | None = None) -> int:

@@ -10,7 +10,7 @@ from autoreel.captions.service import get_post
 from autoreel.config import Settings, get_settings
 from autoreel.database import session_scope
 from autoreel.models import Clip, ClipPlan, ClipStatus, PostStatus, Render, ScheduledPost, Series
-from autoreel.series.service import series_label
+from autoreel.series.service import series_chain, series_label
 
 ACTIVE = (PostStatus.SCHEDULED, PostStatus.PUBLISHING, PostStatus.PUBLISHED)
 
@@ -140,7 +140,14 @@ def series_times(video_id: str, settings: Settings) -> tuple[list[time], int]:
             ),
             key=lambda s: as_utc(s.created_at),
         )
-        lane = [s.video_id for s in active].index(video_id)
+    # Videos of one series chain (same name, same account) share one lane.
+    lanes_in_order: list[str] = []
+    for s in active:
+        root = series_chain(s.video_id)[0]
+        if root not in lanes_in_order:
+            lanes_in_order.append(root)
+    lane = lanes_in_order.index(series_chain(video_id)[0])
+    active = lanes_in_order
     per_series = max(1, per_series_max)
     lanes = max(len(active), max(1, len(times) // per_series))
     lane_times = [t for i, t in enumerate(times) if i % lanes == lane % lanes]
@@ -208,7 +215,15 @@ def schedule_clips(
         key, _times, daily_max, _ = account_limits(video_id, settings)
         same_account = [p for p in active if keys.get(p.video_id, key) == key]
         taken = [when(p) for p in same_account]
-        own_taken = [when(p) for p in active if p.video_id == video_id]
+        chain = set(series_chain(video_id))
+        own_taken = [when(p) for p in active if p.video_id in chain]
+        # A later video of a series starts after the earlier video's last part.
+        earlier = [
+            as_utc(p.scheduled_at)
+            for p in active
+            if p.video_id in chain and p.video_id != video_id and p.status != PostStatus.PUBLISHED
+        ]
+        not_before = max(earlier, default=None)
 
     times, own_max = series_times(video_id, settings)
 
@@ -221,7 +236,10 @@ def schedule_clips(
             own_taken.append(first)
             yield from free_slots(first, times, daily_max, taken, own_taken, own_max)
         else:
-            yield from free_slots(local_now(), times, daily_max, taken, own_taken, own_max)
+            start = local_now()
+            if not_before is not None and as_local(not_before) > start:
+                start = as_local(not_before)
+            yield from free_slots(start, times, daily_max, taken, own_taken, own_max)
 
     slots = slot_times()
     outcomes: list[ScheduleOutcome] = []
@@ -358,7 +376,8 @@ def rearrange_waiting(start_day: date | None = None, settings: Settings | None =
         for post in waiting:
             clip = session.get(Clip, post.clip_id)
             part = (clip.part_number or 0) if clip else 0
-            by_video.setdefault(post.video_id, []).append((part, post.id))
+            root = series_chain(post.video_id)[0]  # videos of one series stay together, in order
+            by_video.setdefault(root, []).append((part, post.id))
         order = {s.video_id: as_utc(s.created_at) for s in session.query(Series).all()}
     videos = sorted(by_video, key=lambda v: order.get(v, datetime.max.replace(tzinfo=UTC)))
 

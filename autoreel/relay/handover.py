@@ -80,11 +80,9 @@ def _previous_part(session, post: ScheduledPost) -> ScheduledPost | None:
     clip = session.get(Clip, post.clip_id)
     if clip is None or clip.kind != "sequential" or not clip.part_number or clip.part_number < 2:
         return None
-    previous = (
-        session.query(Clip)
-        .filter_by(plan_id=clip.plan_id, kind="sequential", part_number=clip.part_number - 1)
-        .first()
-    )
+    from autoreel.series.service import previous_chain_clip
+
+    previous = previous_chain_clip(session, clip)
     if previous is None:
         return None
     return (

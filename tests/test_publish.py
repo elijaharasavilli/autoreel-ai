@@ -3,6 +3,7 @@ import json
 import urllib.error
 import urllib.request
 from datetime import UTC, datetime, time, timedelta
+from pathlib import Path
 
 import pytest
 
@@ -214,13 +215,47 @@ def test_temporary_problem_retries_then_gives_up(ready_video):
         assert session.get(ScheduledPost, post_id).attempts == 3
 
 
-def test_permanent_problem_fails_immediately(ready_video):
+def _fresh_render(monkeypatch, post_id):
+    """Stand-in for making the clip again (the test video has no real source file)."""
+    with session_scope() as session:
+        path = session.get(ScheduledPost, post_id).video_path
+    remade = []
+    monkeypatch.setattr(
+        "autoreel.render.service.render_clip_now",
+        lambda clip_id, settings=None: remade.append(clip_id) or Path(path),
+    )
+    return remade
+
+
+def test_instagram_processing_error_retries_once_with_a_fresh_video(ready_video, monkeypatch):
     post_id = _one_post(ready_video)
+    remade = _fresh_render(monkeypatch, post_id)
     result = publish_post(
         post_id, FakeInstagram(statuses=["ERROR"]), "ig1", local_urls_for, sleep=lambda s: None
     )
-    assert result.status == "failed"
-    assert "could not process" in result.message
+    assert result.status == "retry"  # e.g. "error code 2207077": often a hiccup at Instagram
+    assert "could not process" in result.message and "freshly made" in result.message
+    with session_scope() as session:
+        post = session.get(ScheduledPost, post_id)
+        assert post.video_path == ""  # made again before the next try
+        post.scheduled_at = datetime.now(UTC)
+    again = publish_post(
+        post_id, FakeInstagram(statuses=["ERROR"]), "ig1", local_urls_for, sleep=lambda s: None
+    )
+    assert again.status == "failed"  # twice: it needs a human look
+    assert len(remade) == 1
+
+
+def test_processing_error_then_success(ready_video, monkeypatch):
+    post_id = _one_post(ready_video)
+    _fresh_render(monkeypatch, post_id)
+    publish_post(
+        post_id, FakeInstagram(statuses=["ERROR"]), "ig1", local_urls_for, sleep=lambda s: None
+    )
+    with session_scope() as session:
+        session.get(ScheduledPost, post_id).scheduled_at = datetime.now(UTC)
+    result = publish_post(post_id, FakeInstagram(), "ig1", local_urls_for, sleep=lambda s: None)
+    assert result.status == "published"
 
 
 def test_daily_limit_waits_instead_of_failing(ready_video):

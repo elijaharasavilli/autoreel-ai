@@ -171,9 +171,12 @@ def plan_clips(
         clips: list[PlannedClip] = []
         if mode in (ProcessingMode.SEQUENTIAL, ProcessingMode.HYBRID):
             parts = plan_sequential(ctx, style=split_style)
-            for number, (first, last) in enumerate(parts, 1):
+            from autoreel.series.service import part_offset
+
+            offset = part_offset(video_id)  # a second video of a series goes on: Part 6, 7...
+            for number, (first, last) in enumerate(parts, offset + 1):
                 clip = _make_clip(ctx, "sequential", first, last, part_number=number)
-                if split_style == "suspense" and number < len(parts):
+                if split_style == "suspense" and number < offset + len(parts):
                     ending = sentence_suspense(sentences, last, ctx.median_wps)
                     why = ", ".join(ending.reasons) or "no clear cliffhanger here"
                     clip.explanation.append(f"Ends with suspense {ending.score:.2f}/1 ({why})")

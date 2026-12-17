@@ -322,3 +322,17 @@ def test_server_runs_one_round_from_the_command_line(tmp_path):
 
     assert main(["--dir", str(tmp_path / "relay"), "--once"]) == 0
     assert (tmp_path / "relay" / "results.json").exists()
+
+
+def test_server_tries_once_more_when_instagram_cannot_process(cloud):
+    _hand(cloud)
+    server = cloud["server"]
+    cloud["instagram"].statuses = ["ERROR"]
+    server.run_once(now=cloud["start"] + timedelta(hours=1))
+    jobs = server.load_state()["jobs"]
+    first = min(jobs.values(), key=lambda j: j.get("part") or 0)
+    assert first["status"] == "pending" and "try again" in first["message"]
+    server.run_once(now=cloud["start"] + timedelta(hours=3))
+    jobs = server.load_state()["jobs"]
+    first = min(jobs.values(), key=lambda j: j.get("part") or 0)
+    assert first["status"] == "failed"  # the second refusal needs a human look

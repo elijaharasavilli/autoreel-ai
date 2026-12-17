@@ -209,7 +209,11 @@ class RelayServer:
             if code in ("FINISHED", "PUBLISHED"):
                 return
             if code in ("ERROR", "EXPIRED"):
-                raise InstagramError(f"Instagram could not process the video ({code}: {detail})")
+                error = InstagramError(
+                    f"Instagram could not process the video ({code}: {detail})", transient=True
+                )
+                error.processing = True  # often a hiccup on Instagram's side: try once more
+                raise error
             if waited >= self.max_wait:
                 raise InstagramError("Instagram is still processing the video.", transient=True)
             self.sleep(self.poll_seconds)
@@ -300,6 +304,8 @@ class RelayServer:
             tg.send(f"{tag}Posted: {job.get('title')}\n{permalink or ''}{extra}")
         except Exception as exc:  # decide: try again later, or give up
             transient = getattr(exc, "transient", False) or not isinstance(exc, InstagramError)
+            if getattr(exc, "processing", False) and job["attempts"] > 1:
+                transient = False  # Instagram refused the same video twice
             message = str(exc)[:1000]
             if transient and job["attempts"] < MAX_ATTEMPTS:
                 job.update(

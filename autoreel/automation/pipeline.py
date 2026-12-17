@@ -109,7 +109,13 @@ def choose_clips_to_approve(video_id: str, settings: Settings) -> list[str]:
 
 
 def _series_name_for(path: Path) -> tuple[str, bool]:
-    """Series name from the file name ('Sand Falling.mp4'), or a numbered placeholder."""
+    """Series name typed on Telegram, else from the file name ('Sand Falling.mp4'),
+    else a numbered placeholder."""
+    from autoreel.automation.upload import read_series_sidecar
+
+    typed = read_series_sidecar(path)
+    if typed:
+        return typed, True
     name = name_from_filename(path)
     if name:
         return name, True
@@ -140,6 +146,9 @@ def process_video_file(path: Path, settings: Settings | None = None, steps=None)
         series_name, from_file = _series_name_for(path)
         account_key = account_key_for_inbox_file(path, settings)
         stored = _move(path, settings.data_dir / "originals")  # original is kept, never deleted
+        from autoreel.automation.upload import series_sidecar
+
+        series_sidecar(path).unlink(missing_ok=True)
         mode = ProcessingMode(settings.autopilot_clip_mode)
         result.video_id = ingest_video(stored, mode=mode, copy=False, settings=settings).video_id
         set_series(result.video_id, series_name)
@@ -164,7 +173,12 @@ def process_video_file(path: Path, settings: Settings | None = None, steps=None)
 
 
 def continue_video(
-    video_id: str, file_name: str, name_note: str, settings: Settings, steps=None
+    video_id: str,
+    file_name: str,
+    name_note: str,
+    settings: Settings,
+    steps=None,
+    retranscribe: bool = False,
 ) -> PipelineResult:
     """Everything after the file is added: transcribe, plan, captions (and schedule in full mode).
 
@@ -178,7 +192,9 @@ def continue_video(
         else:
             from autoreel.publish.account import speech_language
 
-            transcribe_video(video_id, language=speech_language(video_id, settings))
+            transcribe_video(
+                video_id, language=speech_language(video_id, settings), force=retranscribe
+            )
         subtitle_note = ""
         try:
             detection = steps.get("detect", detect_and_save)(video_id)
@@ -231,3 +247,46 @@ def interrupted_videos(settings: Settings | None = None) -> list[tuple[str, dict
     return [
         (vid, info) for vid, info in _pending(settings).items() if not lock_owner(vid, settings)
     ]
+
+
+def find_videos(text: str) -> list[tuple[str, str]]:
+    """(video ID, series name) of videos whose ID starts with, or series name contains, text."""
+    from autoreel.models import Video
+
+    wanted = "".join(ch for ch in text.lower() if ch.isalnum())
+    found = []
+    with session_scope() as session:
+        for video in session.query(Video).order_by(Video.created_at).all():
+            series = session.query(Series).filter_by(video_id=video.id).first()
+            name = series.name if series else video.original_filename
+            simple = "".join(ch for ch in name.lower() if ch.isalnum())
+            if video.id.startswith(text) or (wanted and wanted in simple):
+                found.append((video.id, name))
+    return found
+
+
+def redo_video(video_id: str, settings: Settings | None = None, steps=None) -> PipelineResult:
+    """Make a video's parts again from the start: hear it again in its account's language,
+    plan, write captions (and schedule in full mode). For a video processed with the wrong
+    language. Refused once a part is on Instagram; waiting parts are cancelled first."""
+    from autoreel.models import PostStatus, ScheduledPost, Video
+
+    settings = settings or get_settings()
+    with session_scope() as session:
+        video = session.get(Video, video_id)
+        if video is None:
+            return PipelineResult("", video_id, ok=False, message=f"No video {video_id}")
+        name = video.original_filename
+        posts = session.query(ScheduledPost).filter_by(video_id=video_id).all()
+        if any(p.status in (PostStatus.PUBLISHED, PostStatus.PUBLISHING) for p in posts):
+            return PipelineResult(
+                name, video_id, ok=False,
+                message="Some parts are already on Instagram, so this video can't be redone.",
+            )  # fmt: skip
+        cancelled = 0
+        for post in posts:
+            if post.status in (PostStatus.SCHEDULED, PostStatus.FAILED, PostStatus.DRAFT):
+                post.status = PostStatus.CANCELLED
+                cancelled += 1
+    note = f"Redone ({cancelled} waiting part(s) cancelled)."
+    return continue_video(video_id, name, note, settings, steps, retranscribe=True)

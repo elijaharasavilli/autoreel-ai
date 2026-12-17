@@ -55,7 +55,8 @@ HELP = (
     "/report - weekly report now\n"
     "/pause - stop posting and processing\n"
     "/resume - start again\n"
-    "/help - this list"
+    "/help - this list\n\n"
+    "Send a video (as a file) to add it: I'll ask the channel and the series name."
 )
 
 
@@ -97,7 +98,13 @@ def status_text(settings: Settings) -> str:
     telegram_ok = telegram_check(settings, send_test=False)[0]
     lines.append(f"Telegram: {'connected' if telegram_ok else 'NOT working (run telegram-test)'}")
     inbox = list(settings.inbox_dir.rglob("*")) if settings.inbox_dir.exists() else []
-    lines.append(f"Videos in inbox: {len([p for p in inbox if p.is_file()])}")
+    from autoreel.media.probe import SUPPORTED_EXTENSIONS
+
+    videos = [p for p in inbox if p.is_file() and p.suffix.lower() in SUPPORTED_EXTENSIONS]
+    lines.append(f"Videos in inbox: {len(videos)}")
+    downloads = load_state(settings).get("downloads", [])
+    if downloads:
+        lines.append(f"Videos coming from Telegram: {len(downloads)}")
     from autoreel.relay.handover import relay_status_line
 
     cloud = relay_status_line(settings)
@@ -200,6 +207,7 @@ class Autopilot:
         self.last_publish = 0.0
         self.last_inbox = 0.0
         self.last_render = 0.0
+        self.downloader = None  # videos sent to the bot (started in run)
 
     # --------------------------------------------------------------- light jobs
     def publish_due(self) -> None:
@@ -229,12 +237,44 @@ class Autopilot:
                 elif r.status == "failed":
                     self.print(f"[FAILED] {tag}{r.title}: {r.message}")
                     self.notify.send(f"{tag}Could not post: {r.title}\n{r.message[:300]}")
+                elif r.status == "retry" and "could not process" in r.message:
+                    self.print(f"[RETRY] {tag}{r.title}: {r.message}")
+                    self.notify.send(
+                        f"{tag}Instagram could not process {r.title}. "
+                        "AutoReel makes the video again and tries once more in about 15 minutes."
+                    )
             try:
                 stats = collect_metrics(client, settings=self.settings, account_key=account.key)
                 if stats.collected:
                     self.print(f"[STATS] {tag}updated {stats.collected} Reel(s)")
             except InstagramError as exc:
                 self.print(f"[STATS] {tag}skipped: {exc}")
+
+    def warn_late(self) -> None:
+        """One Telegram message per post that missed its time (and why), so nothing waits
+        silently, e.g. Part 25 held back because Part 24 failed."""
+        from autoreel.publish.account import account_for_post
+        from autoreel.publish.publisher import late_posts
+
+        warned = set(load_state(self.settings).get("late_warned", []))
+        late = late_posts()
+        new = [item for item in late if item[0] not in warned]
+        for post_id, title, due, why in new[:5]:
+            account = account_for_post(post_id, self.settings)
+            tag = f"[{account.name}] " if account and len(list_accounts(self.settings)) > 1 else ""
+            self.print(f"[LATE] {tag}{title} (due {as_local(due):%a %H:%M}): {why}")
+            self.notify.send(
+                f"Late: {tag}{title}\nIt was due {as_local(due):%a %d %b %H:%M}.\n"
+                f"Why: {why[:300]}\nIt goes out by itself as soon as it can. "
+                "To post it at once: /postnow, to give everything new times: /rearrange"
+            )
+        if len(new) > 5:
+            self.notify.send(f"...and {len(new) - 5} more late part(s). Send /queue to see them.")
+        # remember only posts that are still late (so a later delay is reported again)
+        update_state(
+            self.settings,
+            late_warned=sorted({p for p, *_ in late} & (warned | {p for p, *_ in new})),
+        )
 
     def publish_due_youtube(self, account, tag: str) -> None:
         from autoreel.publish.account import youtube_client
@@ -284,11 +324,51 @@ class Autopilot:
             return
         for update in updates:
             update_state(self.settings, telegram_offset=update["update_id"] + 1)
-            message = update.get("message") or {}
-            if str((message.get("chat") or {}).get("id")) != str(self.notify.chat_id):
-                continue  # ignore everyone except you
-            reply = handle_command(message.get("text", ""), self.settings)
-            self.notify.send(reply)
+            try:
+                self.handle_update(update)
+            except Exception as exc:  # one odd message never stops Autopilot
+                log.exception("Telegram update failed")
+                self.print(f"[TELEGRAM] problem with a message: {exc}")
+
+    def _reply(self, replies) -> None:
+        for reply in replies:
+            if reply.buttons:
+                try:
+                    self.notify.bot.send_message(self.notify.chat_id, reply.text, reply.buttons)
+                except TelegramError as exc:
+                    log.warning("Could not send Telegram message: %s", exc)
+            else:
+                self.notify.send(reply.text)
+
+    def handle_update(self, update: dict) -> None:
+        from autoreel.automation import upload
+
+        callback = update.get("callback_query")
+        if callback:
+            chat = ((callback.get("message") or {}).get("chat") or {}).get("id")
+            if str(chat) != str(self.notify.chat_id):
+                return  # ignore everyone except you
+            try:
+                self.notify.bot.answer_callback(callback.get("id", ""))
+            except TelegramError:
+                pass
+            replies, job = upload.on_button(callback.get("data", ""), self.settings)
+            self._reply(replies)
+            if job is not None and self.downloader is not None:
+                self.downloader.add(job)
+            return
+        message = update.get("message") or {}
+        if str((message.get("chat") or {}).get("id")) != str(self.notify.chat_id):
+            return  # ignore everyone except you
+        if upload.video_in(message) is not None:
+            self._reply(upload.on_video(message, self.settings))
+            return
+        text = message.get("text", "")
+        answer = upload.on_text(text, self.settings)
+        if answer is not None:
+            self._reply(answer)
+            return
+        self.notify.send(handle_command(text, self.settings))
 
     def light_loop(self) -> None:
         while not self.stop_event.is_set():
@@ -298,6 +378,7 @@ class Autopilot:
                     self.last_publish = time.monotonic()
                     if not is_paused(self.settings):
                         self.publish_due()
+                        self.warn_late()
                 self.weekly_report()
             except Exception as exc:  # never stop because of one problem
                 log.exception("Autopilot error")
@@ -345,13 +426,18 @@ class Autopilot:
                 mb = result.freed_bytes / 1024**2
                 self.print(f"[CLEANUP] deleted files of {result.posts} posted clip(s), {mb:.0f} MB")
             from autoreel.media.deletion import cleanup_finished_videos
+            from autoreel.series.service import get_series
 
             for video_id, freed in cleanup_finished_videos(self.settings):
                 mb = freed / 1024**2
-                self.print(
-                    f"[CLEANUP] all parts posted: deleted full video {video_id} ({mb:.0f} MB)"
+                series = get_series(video_id)
+                name = series.name if series else video_id
+                self.print(f"[CLEANUP] all parts posted: deleted full video {name} ({mb:.0f} MB)")
+                self.notify.send(
+                    f"Cleaned up {name}: every part was posted "
+                    f"{self.settings.cleanup_source_after_days:g} days ago, so its full video "
+                    f"was deleted ({mb:.0f} MB freed). Views and stats are kept."
                 )
-                self.notify.send(f"Series finished: deleted its full video to free {mb:.0f} MB.")
 
     # --------------------------------------------------------------- cloud server
     def relay_round(self) -> None:
@@ -392,6 +478,13 @@ class Autopilot:
         self.notify.send("AutoReel Autopilot started. Send /help for commands.")
         inbox = threading.Thread(target=self.inbox_loop, daemon=True)
         inbox.start()
+        if self.notify.enabled:
+            from autoreel.automation.upload import Downloader
+
+            self.downloader = Downloader(
+                self.settings, self.notify.bot, self.notify.chat_id, self.print
+            )
+            self.downloader.start()
         from autoreel.relay.handover import relay_enabled
 
         if relay_enabled(self.settings):

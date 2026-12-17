@@ -37,6 +37,39 @@ Already added a video? Set its account in the dashboard (Videos & clips > Instag
 account) or with `python -m autoreel.cli video-account VIDEO-ID telugu`, then use
 `rearrange` so its waiting parts get that account's times.
 
+Or send the video to your Telegram bot: it asks the channel and the series name
+(docs/TELEGRAM_UPLOAD.md).
+
+## A long story in several videos
+
+Give every video of one story the same series name on the same account
+(`Love Ki Century.mp4`, then the next file also named `Love Ki Century`, or pick the
+series on Telegram). The numbering goes on (Part 13 after Part 12), the later video's
+parts are scheduled after the earlier ones, Part 13 waits until Part 12 is posted, and
+the "Part 13 is out" comment goes on Part 12.
+
+## Two accounts saved the wrong way round
+
+If, say, your Hindi channel was saved as `telugu` and your Telugu channel as `hindi`:
+
+```powershell
+.venv\Scripts\python -m autoreel.cli account-swap telugu hindi
+```
+
+The folder names and languages stay; the Instagram accounts behind them trade places.
+Every video already added keeps posting to the same real Instagram account, waiting
+inbox files move to the matching folder, and the cloud server is told.
+
+Videos that were heard in the wrong language (Whisper was told "Telugu" for a Hindi
+video) can be made again, as long as none of their parts is on Instagram yet:
+
+```powershell
+.venv\Scripts\python -m autoreel.cli redo-video "love ki" --all
+```
+
+It cancels the waiting parts, listens again in the right language, plans the parts and
+writes new captions (in review mode: approve them again in the dashboard).
+
 ## What changes per account
 
 | | |

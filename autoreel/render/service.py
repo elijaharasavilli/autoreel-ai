@@ -174,7 +174,13 @@ def render_clips(
 def _parts_per_plan(plan_ids: set[str]) -> dict[str, int]:
     with session_scope() as session:
         return {
-            plan_id: session.query(Clip).filter_by(plan_id=plan_id, kind="sequential").count()
+            plan_id: max(
+                (
+                    c.part_number or 0
+                    for c in session.query(Clip).filter_by(plan_id=plan_id, kind="sequential")
+                ),
+                default=0,
+            )
             for plan_id in plan_ids
         }
 

@@ -180,6 +180,78 @@ def remove_account(key: str, settings: Settings | None = None) -> None:
     _write(data, settings)
 
 
+# What stays with the folder name when two accounts are swapped: the name and languages.
+_KEPT_ON_SWAP = ("key", "language", "caption_language")
+
+
+def swap_accounts(first: str, second: str, settings: Settings | None = None) -> list[str]:
+    """Fix two accounts set up the wrong way round (e.g. the Hindi channel saved as
+    'telugu'). The folder names and languages stay; the Instagram accounts behind them
+    (ID, @name, token, label, times) trade places. Every video goes on posting to the
+    same real Instagram account as before, and waiting inbox files move with it.
+    Returns what was done, line by line."""
+    import shutil
+
+    from autoreel.database import session_scope
+    from autoreel.models import VideoAccount
+
+    settings = settings or get_settings()
+    a, b = get_account(first, settings), get_account(second, settings)
+    if a is None or b is None:
+        missing = first if a is None else second
+        raise InstagramError(f"No account called '{missing}'. See: python -m autoreel.cli accounts")
+    if a.key == b.key:
+        raise InstagramError("Give two different accounts.")
+    if a.platform != b.platform:
+        raise InstagramError("Only two Instagram accounts (or two YouTube channels) can swap.")
+    da, db = _to_dict(a), _to_dict(b)
+    new_a = {**db, **{k: da[k] for k in _KEPT_ON_SWAP}}
+    new_b = {**da, **{k: db[k] for k in _KEPT_ON_SWAP}}
+    data = _read(settings)
+    data["accounts"] = [
+        new_a if x.get("key") == a.key else new_b if x.get("key") == b.key else x
+        for x in data.get("accounts", [])
+    ]
+    _write(data, settings)
+
+    moved_videos = 0
+    with session_scope() as session:
+        for row in session.query(VideoAccount).all():
+            if row.account_key == a.key:
+                row.account_key, moved_videos = b.key, moved_videos + 1
+            elif row.account_key == b.key:
+                row.account_key, moved_videos = a.key, moved_videos + 1
+
+    # Files still waiting in the two inbox folders follow their real account too.
+    folder_a, folder_b = settings.inbox_dir / a.key, settings.inbox_dir / b.key
+    swap = settings.inbox_dir / f".swap-{a.key}"
+    moved_files = 0
+    for folder in (folder_a, folder_b):
+        folder.mkdir(parents=True, exist_ok=True)
+    swap.mkdir(parents=True, exist_ok=True)
+    for path in list(folder_a.iterdir()):
+        if path.is_file():
+            shutil.move(str(path), swap / path.name)
+    for path in list(folder_b.iterdir()):
+        if path.is_file():
+            shutil.move(str(path), folder_a / path.name)
+            moved_files += 1
+    for path in list(swap.iterdir()):
+        shutil.move(str(path), folder_b / path.name)
+        moved_files += 1
+    swap.rmdir()
+
+    a2, b2 = get_account(a.key, settings), get_account(b.key, settings)
+    return [
+        f"{a2.key}: now @{a2.username} ({a2.name}), {LANGUAGES.get(a2.language, a2.language)} "
+        f"videos, posts at {a2.times(settings)}",
+        f"{b2.key}: now @{b2.username} ({b2.name}), {LANGUAGES.get(b2.language, b2.language)} "
+        f"videos, posts at {b2.times(settings)}",
+        f"{moved_videos} video(s) keep posting to the same Instagram account as before.",
+        f"{moved_files} waiting inbox file(s) moved to the matching folder.",
+    ]
+
+
 def load_account(settings: Settings | None = None) -> Account | None:
     """The default account (kept for older code and the single-account setup)."""
     return default_account(settings)

@@ -67,6 +67,10 @@ flowchart LR
 - [x] Stories: every Reel is also posted as a Story (clips over 59 s get a trimmed Story copy)
 - [x] Covers: auto-generated Reel cover images (real frame + big title + part badge)
 - [x] Autopilot: starts with Windows, inbox folder automation, Telegram control, weekly reports
+- [x] Send videos to the Telegram bot (up to 2 GB): pick the channel and series with buttons, it lands in the right inbox (docs/TELEGRAM_UPLOAD.md)
+- [x] A story in several videos: the same series name goes on numbering (Part 13 after Part 12) and keeps the order
+- [x] Late-post alerts on Telegram (with the reason), channel name on every waiting post, one automatic retry when Instagram can't process a video
+- [x] `account-swap` for two channels saved the wrong way round, `redo-video` for a video heard in the wrong language
 
 ## Setup (Windows PowerShell)
 ```powershell

@@ -210,7 +210,9 @@ def make_cover(
             .first()
         )
         post = session.query(PostMetadata).filter_by(clip_id=clip_id).first()
-        parts = session.query(Clip).filter_by(plan_id=clip.plan_id, kind="sequential").count()
+        from autoreel.series.service import chain_total_parts
+
+        parts = chain_total_parts(session, clip)
         source = Path(video.stored_path)
         start, duration, part_number = clip.start, clip.duration, clip.part_number
         video_id = clip.video_id
