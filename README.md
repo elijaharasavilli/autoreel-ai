@@ -9,8 +9,9 @@ cuts it into parts that each end on a cliffhanger, writes the captions, renders 
 with subtitles and covers, and posts them on time by itself. It runs on a normal laptop, with
 local AI, for free.
 
-<!-- Replace the next line with the video: drag the MP4 into GitHub's README editor and keep the link on its own line. -->
-VIDEO_GOES_HERE
+## Demo
+
+https://github.com/user-attachments/assets/147ff89b-4e7c-4258-9719-8d13b31c5543
 
 ## Results
 
