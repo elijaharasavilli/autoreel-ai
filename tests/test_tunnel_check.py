@@ -147,3 +147,84 @@ def test_restart_channel_keeps_parts_whose_video_is_gone(app_env, monkeypatch):
     times, missing = restart_channel("hindi")
     assert times == []
     assert missing == ["Gone Story \u2022 Part 1", "Gone Story \u2022 Part 2"]
+
+
+def test_old_failed_result_does_not_undo_a_retry(app_env):
+    import json
+
+    from autoreel.database import session_scope
+    from autoreel.models import PostStatus, RelayJob, ScheduledPost
+    from autoreel.publish.publisher import retry_failed
+    from autoreel.relay.handover import sync_results
+    from tests.test_rearrange import _series
+
+    _series("v1", "F-Rank Trash", datetime.now(UTC) - timedelta(days=3), parts=3, published=1)
+    with session_scope() as session:
+        post = session.query(ScheduledPost).filter(ScheduledPost.title.like("%Part 2")).one()
+        post.status = PostStatus.FAILED
+        session.add(RelayJob(post_id=post.id, job_id="old", remote_status="failed"))
+        post_id = post.id
+
+    class Server:
+        def get_text(self, name):
+            return json.dumps({"jobs": {"old": {"status": "failed", "message": "link"}}})
+
+    retry_failed()
+    sync_results(transport=Server())
+    with session_scope() as session:
+        assert session.get(ScheduledPost, post_id).status == PostStatus.SCHEDULED
+
+
+def _plan_setup(monkeypatch, times="18:00,21:00", per_story=1):
+    from autoreel.publish import account, scheduler
+
+    monkeypatch.setattr(account, "account_key_for_video", lambda vid, settings=None: "telugu")
+    monkeypatch.setattr(account, "post_account_keys", lambda settings=None: {})
+    monkeypatch.setattr(
+        scheduler,
+        "account_limits",
+        lambda vid, settings: (
+            "telugu",
+            [datetime.strptime(t, "%H:%M").time() for t in times.split(",")],
+            4,
+            per_story,
+        ),
+    )
+
+
+def test_daily_plan_one_a_day_per_story_first_tonight(app_env, monkeypatch):
+    from datetime import time as dtime
+
+    from autoreel.publish.scheduler import daily_plan
+    from tests.test_rearrange import _series
+
+    _plan_setup(monkeypatch)
+    created = datetime.now(UTC) - timedelta(days=1)
+    _series("a", "Mutton Lo Mayajalam", created, parts=4, published=0)
+    _series("b", "Annanu Mosam", created + timedelta(minutes=1), parts=3, published=0)
+    now = datetime(2026, 12, 21, 21, 20, tzinfo=UTC).astimezone()
+    _, plan = daily_plan("telugu", first_today=dtime(22, 0), now=now)
+    by_story: dict[str, list] = {}
+    for title, when in plan:
+        by_story.setdefault(title.split(" \u2022 ")[0], []).append(when)
+    for name, whens in by_story.items():
+        days = [w.date() for w in whens]
+        assert days == sorted(days)
+        assert len(days) == len(set(days)), f"{name}: more than one a day"
+        assert days[0] == now.date(), f"{name}: first part not today"
+    tonight = sorted(w for w in (v[0] for v in by_story.values()))
+    assert (tonight[1] - tonight[0]) == timedelta(minutes=30)
+
+
+def test_daily_plan_without_tonight_starts_from_now(app_env, monkeypatch):
+    from autoreel.publish.scheduler import daily_plan
+    from tests.test_rearrange import _series
+
+    _plan_setup(monkeypatch)
+    _series("h", "Love Ki Century", datetime.now(UTC) - timedelta(days=2), parts=5, published=1)
+    now = datetime.now(UTC)
+    _, plan = daily_plan("telugu", now=now)
+    days = [w.date() for _, w in plan]
+    assert len(plan) == 4
+    assert len(days) == len(set(days))  # one a day
+    assert all(w > now for _, w in plan)

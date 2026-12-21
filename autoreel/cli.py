@@ -1008,6 +1008,61 @@ def cmd_render_upcoming(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_account_limits(args: argparse.Namespace) -> int:
+    from autoreel.publish.account import get_account, save_account
+
+    account = get_account(args.key)
+    if account is None:
+        print(f"[ERROR] No account called '{args.key}'.")
+        return 1
+    if args.per_story is not None:
+        account.per_series_per_day = args.per_story
+    if args.max_per_day is not None:
+        account.max_per_day = args.max_per_day
+    if args.times is not None:
+        account.publish_times = args.times
+    save_account(account)
+    settings = get_settings()
+    print(
+        f"{account.key}: times {account.times(settings)}, max {account.daily_max(settings)} a day,"
+        f" {account.series_daily_max(settings)} a day from each story."
+    )
+    print("New times apply to parts planned from now on. To re-plan waiting parts: daily-plan")
+    return 0
+
+
+def cmd_daily_plan(args: argparse.Namespace) -> int:
+    from datetime import datetime
+
+    from autoreel.publish.account import get_account
+    from autoreel.publish.scheduler import daily_plan
+
+    account = get_account(args.channel)
+    if account is None:
+        print(f"[ERROR] No channel '{args.channel}'.")
+        return 1
+    first = None
+    if args.first_today:
+        try:
+            first = datetime.strptime(args.first_today, "%H:%M").time()
+        except ValueError:
+            print("[ERROR] --first-today needs a time like 22:00")
+            return 1
+    queued, times = daily_plan(account.key, first_today=first)
+    for title in queued:
+        print(f"[QUEUED] {title}")
+    for title, when in times[:20]:
+        print(f"  {when:%a %d %b %H:%M}  {title}")
+    if len(times) > 20:
+        print(f"  ... and {len(times) - 20} more")
+    settings = get_settings()
+    print(
+        f"{len(times)} parts waiting on '{account.key}', "
+        f"{account.series_daily_max(settings)} a day from each story."
+    )
+    return 0
+
+
 def cmd_retry_failed(args: argparse.Namespace) -> int:
     from autoreel.publish.publisher import retry_failed
 
@@ -1314,6 +1369,18 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("render-upcoming", help="render parts that will be posted soon")
     p.set_defaults(func=cmd_render_upcoming)
+
+    p = sub.add_parser("account-limits", help="change a channel's posting times or daily limits")
+    p.add_argument("key", help="channel key, e.g. telugu")
+    p.add_argument("--per-story", type=int, default=None, help="posts a day from each story")
+    p.add_argument("--max-per-day", type=int, default=None, help="posts a day in all")
+    p.add_argument("--times", default=None, help="posting times, e.g. 18:00,21:00")
+    p.set_defaults(func=cmd_account_limits)
+
+    p = sub.add_parser("daily-plan", help="queue a channel's approved parts and re-plan its times")
+    p.add_argument("channel", help="channel key, e.g. telugu")
+    p.add_argument("--first-today", default="", help="post each story's next part today from")
+    p.set_defaults(func=cmd_daily_plan)
 
     p = sub.add_parser("restart-channel", help="post a whole channel again from Part 1")
     p.add_argument("channel", help="channel key, e.g. hindi")

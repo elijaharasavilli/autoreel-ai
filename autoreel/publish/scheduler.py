@@ -359,11 +359,13 @@ def rearrange_waiting(
     settings: Settings | None = None,
     start_at: datetime | None = None,
     only_account: str | None = None,
+    exclude: set[str] | None = None,
 ):
     """Give every waiting part fresh times from `start_day` (default: tomorrow).
 
     `start_at` starts at that exact moment instead (e.g. now), and `only_account`
     moves the parts of one channel only (other channels keep their times).
+    Posts in `exclude` keep their time.
 
     Each series keeps its own evening times and its parts stay in order, so with
     two series a day looks like: A part 3, B part 3, A part 4, B part 4.
@@ -387,6 +389,8 @@ def rearrange_waiting(
         by_video: dict[str, list[tuple[int, str]]] = {}
         for post in waiting:
             if only_account is not None and account_key_for_video(post.video_id) != only_account:
+                continue
+            if exclude and post.id in exclude:
                 continue
             clip = session.get(Clip, post.clip_id)
             part = (clip.part_number or 0) if clip else 0
@@ -419,3 +423,83 @@ def rearrange_waiting(
             post.last_error = None
             results.append((post.title, slot))
     return sorted(results, key=lambda r: r[1])
+
+
+def daily_plan(
+    account_key: str,
+    first_today: time | None = None,
+    gap_minutes: int = 30,
+    now: datetime | None = None,
+    settings: Settings | None = None,
+) -> tuple[list[str], list[tuple[str, datetime]]]:
+    """Plan one channel: queue its approved story parts, then give every waiting part
+    fresh times. With `first_today`, the next part of each story posts today (stories
+    `gap_minutes` apart, from that time) and the rest follow from tomorrow.
+    The daily limit per story comes from the channel's settings (account-limits).
+    Returns (titles newly queued, [(title, time)]).
+    """
+    from autoreel.publish.account import account_key_for_video
+
+    settings = settings or get_settings()
+    tz = local_now().tzinfo
+    now_local = (now or datetime.now(UTC)).astimezone(tz)
+
+    with session_scope() as session:
+        stories = sorted(session.query(Series).all(), key=lambda s: as_utc(s.created_at))
+        story_videos = [s.video_id for s in stories]
+        order = {s.video_id: as_utc(s.created_at) for s in stories}
+    queued: list[str] = []
+    for video_id in story_videos:
+        if account_key_for_video(video_id) != account_key:
+            continue
+        try:
+            outcomes = schedule_clips(video_id, settings=settings)
+        except ScheduleError:
+            continue  # nothing approved and waiting to be queued
+        queued += [o.title for o in outcomes if o.post_id]
+
+    firsts: dict[str, tuple[int, str]] = {}
+    if first_today is not None:
+        with session_scope() as session:
+            waiting = (
+                session.query(ScheduledPost)
+                .filter(ScheduledPost.status.in_([PostStatus.SCHEDULED, PostStatus.FAILED]))
+                .all()
+            )
+            for post in waiting:
+                if account_key_for_video(post.video_id) != account_key:
+                    continue
+                clip = session.get(Clip, post.clip_id)
+                part = (clip.part_number or 0) if clip else 0
+                root = series_chain(post.video_id)[0]
+                if root not in firsts or part < firsts[root][0]:
+                    firsts[root] = (part, post.id)
+        first = datetime.combine(now_local.date(), first_today, tzinfo=tz)
+        if first < now_local + timedelta(minutes=5):
+            first = (now_local + timedelta(minutes=10)).replace(second=0, microsecond=0)
+        roots = sorted(firsts, key=lambda v: order.get(v, datetime.max.replace(tzinfo=UTC)))
+        with session_scope() as session:
+            for i, root in enumerate(roots):
+                post = session.get(ScheduledPost, firsts[root][1])
+                post.scheduled_at = (first + timedelta(minutes=gap_minutes * i)).astimezone(UTC)
+                post.status = PostStatus.SCHEDULED
+                post.attempts = 0
+                post.last_error = None
+
+    exclude = {post_id for _, post_id in firsts.values()}
+    if exclude:
+        rest = rearrange_waiting(
+            start_day=now_local.date() + timedelta(days=1),
+            settings=settings,
+            only_account=account_key,
+            exclude=exclude,
+        )
+    else:
+        rest = rearrange_waiting(settings=settings, start_at=now_local, only_account=account_key)
+    with session_scope() as session:
+        today = [
+            (p.title, as_utc(p.scheduled_at).astimezone(tz))
+            for p in (session.get(ScheduledPost, i) for i in exclude)
+            if p is not None
+        ]
+    return queued, sorted(today + rest, key=lambda r: r[1])

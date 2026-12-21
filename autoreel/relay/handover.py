@@ -360,6 +360,8 @@ def sync_results(settings: Settings | None = None, transport=None) -> SyncResult
             row = rows.get(job_id)
             if row is None or row.remote_status in ("published",):
                 continue
+            if row.remote_status == "failed" and info.get("status") == "failed":
+                continue  # already known: don't undo a retry (retry-failed) with an old result
             status = info.get("status", "")
             post = session.get(ScheduledPost, row.post_id)
             row.remote_message = info.get("message")

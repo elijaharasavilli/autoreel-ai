@@ -17,7 +17,13 @@ The check asked for the new Cloudflare link too early, the server's DNS remember
 - `restart-channel <channel> --yes`: posts a whole channel again from Part 1
   (after you deleted its Reels on Instagram). Other channels keep their times.
 
-Built on top of AutoReel 1.0 (ec22d6a). 269 tests.
+- Fixed: an old "failed" result from the server no longer undoes `retry-failed`.
+- `account-limits <channel> --per-story 1`: each story posts once a day on that channel.
+- `daily-plan <channel> [--first-today 22:00]`: queues the channel's approved parts and
+  re-plans its waiting parts with those limits; with --first-today each story's next part
+  posts today (30 minutes apart) and the rest follow from tomorrow.
+
+Built on top of AutoReel 1.0 (ec22d6a). 272 tests.
 
 ## Install (PowerShell)
 
@@ -27,9 +33,9 @@ Stop-ScheduledTask -TaskName "AutoReel Autopilot"
 git fetch
 git reset --hard origin/main          # drops the wrong local commit, takes GitHub's latest (.env and data\ are not touched)
 git log -1 --oneline                  # must say ec22d6a
-Expand-Archive "$HOME\Downloads\AutoReel-link-fix-v2.zip" -DestinationPath "$HOME\Desktop\ar-linkfix2" -Force
-Copy-Item "$HOME\Desktop\ar-linkfix2\autoreel-ai\*" . -Recurse -Force
-.venv\Scripts\python -m pytest 2>&1 | Select-Object -Last 1   # must say 269 passed
+Expand-Archive "$HOME\Downloads\AutoReel-link-fix-v3.zip" -DestinationPath "$HOME\Desktop\ar-linkfix3" -Force
+Copy-Item "$HOME\Desktop\ar-linkfix3\autoreel-ai\*" . -Recurse -Force
+.venv\Scripts\python -m pytest 2>&1 | Select-Object -Last 1   # must say 272 passed
 git add .
 git status                            # no .env, nothing in data\
 git commit -m "Public link check through public DNS, more tries for link errors, retry-failed, restart-channel"
