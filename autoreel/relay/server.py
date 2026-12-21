@@ -33,6 +33,7 @@ log = logging.getLogger("autoreel.relay")
 
 CHECK_SECONDS = 30
 MAX_ATTEMPTS = 3
+TUNNEL_ATTEMPTS = 6  # the public link failing is never the video's fault: try longer
 RETRY_DELAY = timedelta(minutes=15)
 POLL_SECONDS = 30
 MAX_WAIT_SECONDS = 15 * 60
@@ -307,7 +308,8 @@ class RelayServer:
             if getattr(exc, "processing", False) and job["attempts"] > 1:
                 transient = False  # Instagram refused the same video twice
             message = str(exc)[:1000]
-            if transient and job["attempts"] < MAX_ATTEMPTS:
+            limit = TUNNEL_ATTEMPTS if type(exc).__name__ == "TunnelError" else MAX_ATTEMPTS
+            if transient and job["attempts"] < limit:
                 job.update(
                     status="pending",
                     message=f"Will try again: {message}",
@@ -382,7 +384,8 @@ class RelayServer:
         except Exception as exc:
             transient = getattr(exc, "transient", False) or not isinstance(exc, YouTubeError)
             message = str(exc)[:1000]
-            if transient and job["attempts"] < MAX_ATTEMPTS:
+            limit = TUNNEL_ATTEMPTS if type(exc).__name__ == "TunnelError" else MAX_ATTEMPTS
+            if transient and job["attempts"] < limit:
                 job.update(
                     status="pending",
                     message=f"Will try again: {message}",

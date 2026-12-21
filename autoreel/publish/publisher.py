@@ -23,13 +23,14 @@ from autoreel.models import (
     StoryPost,
 )
 from autoreel.publish.instagram import InstagramError
-from autoreel.publish.tunnel import public_urls_for
+from autoreel.publish.tunnel import TunnelError, public_urls_for
 from autoreel.render.cover import make_cover
 from autoreel.series.service import get_series
 
 log = logging.getLogger(__name__)
 
 MAX_ATTEMPTS = 3
+TUNNEL_ATTEMPTS = 6  # the public link failing is never the video's fault: try longer
 RETRY_DELAY = timedelta(minutes=15)
 POLL_SECONDS = 30
 MAX_WAIT_SECONDS = 15 * 60
@@ -376,7 +377,8 @@ def publish_post(
         if processing and attempts > 0:
             transient = False  # Instagram refused the same video twice: needs a look
         message = str(exc)[:1000]
-        if transient and attempts + 1 < MAX_ATTEMPTS:
+        limit = TUNNEL_ATTEMPTS if isinstance(exc, TunnelError) else MAX_ATTEMPTS
+        if transient and attempts + 1 < limit:
             fields = {}
             if processing:  # make the video file again before the next try
                 fields["video_path"] = ""
@@ -656,7 +658,8 @@ def publish_youtube_post(
             exc, (InstagramError, YouTubeError)
         )
         message = str(exc)[:1000]
-        if transient and attempts + 1 < MAX_ATTEMPTS:
+        limit = TUNNEL_ATTEMPTS if isinstance(exc, TunnelError) else MAX_ATTEMPTS
+        if transient and attempts + 1 < limit:
             _update(
                 post_id,
                 status=PostStatus.SCHEDULED,
@@ -688,3 +691,63 @@ def run_due_youtube(
                 on_start(session.get(ScheduledPost, pid).title)
         results.append(publish_youtube_post(pid, client, account, settings, **kwargs))
     return results
+
+
+def retry_failed(now: datetime | None = None) -> list[str]:
+    """Put every failed post back in the queue, due now, with a fresh count of tries.
+
+    Parts still go out in order, so a series that was stuck behind a failed part moves again.
+    """
+    now = now or datetime.now(UTC)
+    titles = []
+    with session_scope() as session:
+        for post in session.query(ScheduledPost).filter_by(status=PostStatus.FAILED).all():
+            post.status = PostStatus.SCHEDULED
+            post.scheduled_at = now
+            post.attempts = 0
+            post.last_error = "Trying again after it failed earlier."
+            titles.append(post.title)
+    return sorted(titles)
+
+
+def restart_channel(account_key: str, now: datetime | None = None):
+    """Post a whole channel again from Part 1 (you deleted its Reels on Instagram).
+
+    Every part of every video on this channel goes back in the queue, in story order,
+    at the channel's usual times from now on. Other channels are not touched.
+    Returns (new times [(title, when)], titles whose original video file is gone).
+    """
+    from autoreel.models import Video
+    from autoreel.publish.account import account_key_for_video
+    from autoreel.publish.scheduler import rearrange_waiting
+
+    now = now or datetime.now(UTC)
+    missing: list[str] = []
+    with session_scope() as session:
+        posts = (
+            session.query(ScheduledPost)
+            .filter(
+                ScheduledPost.status.in_(
+                    [PostStatus.PUBLISHED, PostStatus.SCHEDULED, PostStatus.FAILED]
+                )
+            )
+            .all()
+        )
+        for post in posts:
+            if account_key_for_video(post.video_id) != account_key:
+                continue
+            video = session.get(Video, post.video_id)
+            if post.status == PostStatus.PUBLISHED:
+                if video is None or not Path(video.stored_path).exists():
+                    missing.append(post.title)  # cannot be made again: leave it as posted
+                    continue
+                post.media_id = None
+                post.permalink = None
+                post.published_at = None
+                post.container_id = None
+                post.video_path = ""  # render again with the current settings
+            post.status = PostStatus.SCHEDULED
+            post.attempts = 0
+            post.last_error = "Channel restarted from Part 1."
+    times = rearrange_waiting(start_at=now, only_account=account_key)
+    return times, sorted(missing)

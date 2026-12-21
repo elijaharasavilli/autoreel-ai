@@ -354,8 +354,16 @@ def post_next_now(name: str = "") -> tuple[ScheduledPost | None, str]:
     )
 
 
-def rearrange_waiting(start_day: date | None = None, settings: Settings | None = None):
+def rearrange_waiting(
+    start_day: date | None = None,
+    settings: Settings | None = None,
+    start_at: datetime | None = None,
+    only_account: str | None = None,
+):
     """Give every waiting part fresh times from `start_day` (default: tomorrow).
+
+    `start_at` starts at that exact moment instead (e.g. now), and `only_account`
+    moves the parts of one channel only (other channels keep their times).
 
     Each series keeps its own evening times and its parts stay in order, so with
     two series a day looks like: A part 3, B part 3, A part 4, B part 4.
@@ -365,6 +373,10 @@ def rearrange_waiting(start_day: date | None = None, settings: Settings | None =
     tz = local_now().tzinfo
     start_day = start_day or (local_now().date() + timedelta(days=1))
     start = datetime.combine(start_day, time(0, 0), tzinfo=tz) - timedelta(minutes=1)
+    if start_at is not None:
+        start = start_at.astimezone(tz)
+    if only_account is not None:
+        from autoreel.publish.account import account_key_for_video
 
     with session_scope() as session:
         waiting = (
@@ -374,6 +386,8 @@ def rearrange_waiting(start_day: date | None = None, settings: Settings | None =
         )
         by_video: dict[str, list[tuple[int, str]]] = {}
         for post in waiting:
+            if only_account is not None and account_key_for_video(post.video_id) != only_account:
+                continue
             clip = session.get(Clip, post.clip_id)
             part = (clip.part_number or 0) if clip else 0
             root = series_chain(post.video_id)[0]  # videos of one series stay together, in order

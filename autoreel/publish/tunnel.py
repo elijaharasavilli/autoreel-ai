@@ -5,22 +5,35 @@ and a free Cloudflare quick tunnel (cloudflared) gives it a public https link.
 Both stop as soon as Instagram has finished processing the video.
 """
 
+import http.client
+import json
 import mimetypes
 import re
 import secrets
 import shutil
+import socket
+import ssl
 import subprocess
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 _TRYCLOUDFLARE = re.compile(r"https://[a-z0-9-]+\.trycloudflare\.com")
+_REGISTERED = re.compile(r"Registered tunnel connection", re.IGNORECASE)
 CHUNK = 1024 * 1024
+# Public DNS asked over https, by IP address, so this computer's own DNS cache is not used.
+# (If the computer asks for a new tunnel name too early, its DNS remembers "no such name"
+# for many minutes, and every check fails with "Name or service not known".)
+FRESH_DNS = (
+    "https://1.1.1.1/dns-query?name={host}&type=A",
+    "https://8.8.8.8/resolve?name={host}&type=A",
+)
 
 
 class TunnelError(Exception):
@@ -132,6 +145,7 @@ class CloudflareTunnel:
             creationflags=flags,
         )
         found: list[str] = []
+        registered = threading.Event()
 
         def read_output() -> None:
             assert self.process and self.process.stdout
@@ -139,11 +153,17 @@ class CloudflareTunnel:
                 match = _TRYCLOUDFLARE.search(line)
                 if match and not found:
                     found.append(match.group(0))
+                if _REGISTERED.search(line):
+                    registered.set()
 
         threading.Thread(target=read_output, daemon=True).start()
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             if found:
+                # The name is printed before Cloudflare has set it up: wait until the
+                # tunnel is connected, so nobody asks for the name too early.
+                registered.wait(timeout=max(0.0, min(30.0, deadline - time.monotonic())))
+                time.sleep(3)
                 return found[0]
             if self.process.poll() is not None:
                 break
@@ -161,18 +181,71 @@ class CloudflareTunnel:
         self.process = None
 
 
-def wait_until_reachable(url: str, expected_size: int, timeout: float = 90) -> None:
+def fresh_addresses(host: str, timeout: float = 10) -> list[str]:
+    """IPv4 addresses of `host` from public DNS (not this computer's cache). [] if none yet."""
+    for template in FRESH_DNS:
+        request = urllib.request.Request(
+            template.format(host=host), headers={"Accept": "application/dns-json"}
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                data = json.loads(response.read().decode("utf-8"))
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+            continue  # this DNS service is not reachable: try the next one
+        return [a["data"] for a in data.get("Answer", []) if a.get("type") == 1 and a.get("data")]
+    raise OSError("public DNS is not reachable")
+
+
+def head_via_address(url: str, address: str, timeout: float = 15) -> int:
+    """HEAD request to `url`, connecting to `address` directly. Returns Content-Length."""
+    parts = urllib.parse.urlsplit(url)
+    host = parts.hostname or ""
+    context = ssl.create_default_context()
+    raw = socket.create_connection((address, parts.port or 443), timeout=timeout)
+    conn = http.client.HTTPSConnection(host, parts.port or 443, timeout=timeout, context=context)
+    conn.sock = context.wrap_socket(raw, server_hostname=host)
+    try:
+        path = parts.path + (f"?{parts.query}" if parts.query else "")
+        conn.request("HEAD", path, headers={"Host": host, "User-Agent": "AutoReel"})
+        response = conn.getresponse()
+        if response.status >= 400:
+            raise OSError(f"HTTP {response.status}")
+        return int(response.headers.get("Content-Length", -1))
+    finally:
+        conn.close()
+
+
+def _head_normal(url: str) -> int:
+    request = urllib.request.Request(url, method="HEAD")
+    with urllib.request.urlopen(request, timeout=15) as response:
+        return int(response.headers.get("Content-Length", -1))
+
+
+def check_once(url: str) -> int:
+    """Content-Length of `url`, found the way Instagram will find it (public DNS)."""
+    host = urllib.parse.urlsplit(url).hostname or ""
+    try:
+        addresses = fresh_addresses(host)
+    except OSError:
+        return _head_normal(url)  # public DNS blocked here: fall back to the normal way
+    if not addresses:
+        raise OSError("the new link is not in public DNS yet")
+    return head_via_address(url, addresses[0])
+
+
+def wait_until_reachable(
+    url: str, expected_size: int, timeout: float = 150, check: Callable[[str], int] | None = None
+) -> None:
     """New tunnel addresses need a few seconds before the internet can see them."""
+    check = check or check_once
     deadline = time.monotonic() + timeout
     last_error = ""
     while time.monotonic() < deadline:
         try:
-            request = urllib.request.Request(url, method="HEAD")
-            with urllib.request.urlopen(request, timeout=15) as response:
-                if int(response.headers.get("Content-Length", -1)) == expected_size:
-                    return
-                last_error = "wrong file size"
-        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            if check(url) == expected_size:
+                return
+            last_error = "wrong file size"
+        except (OSError, http.client.HTTPException) as exc:  # URLError, SSLError, timeouts too
             last_error = str(exc)
         time.sleep(3)
     raise TunnelError(f"The public link did not work in time ({last_error}).")

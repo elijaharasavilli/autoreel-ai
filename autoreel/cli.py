@@ -1008,6 +1008,48 @@ def cmd_render_upcoming(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_retry_failed(args: argparse.Namespace) -> int:
+    from autoreel.publish.publisher import retry_failed
+
+    titles = retry_failed()
+    if not titles:
+        print("No failed posts. Nothing to do.")
+        return 0
+    print(f"Back in the queue, due now ({len(titles)}):")
+    for title in titles:
+        print(f"  {title}")
+    print("Autopilot posts them in order within a few minutes, and the later parts follow")
+    print("at their usual times. If the laptop is asleep, the cloud server gets them at")
+    print("the next sync (or run: relay-sync).")
+    return 0
+
+
+def cmd_restart_channel(args: argparse.Namespace) -> int:
+    from autoreel.publish.account import list_accounts
+    from autoreel.publish.publisher import restart_channel
+
+    keys = [a.key for a in list_accounts()]
+    if args.channel not in keys:
+        print(f"[ERROR] No channel '{args.channel}'. Channels: {', '.join(keys)}")
+        return 1
+    if not args.yes:
+        print(f"This puts EVERY part of the '{args.channel}' channel back in the queue,")
+        print("from Part 1, also the parts already posted. Only do this if you deleted")
+        print("them on Instagram. Run again with --yes to do it.")
+        return 1
+    times, missing = restart_channel(args.channel)
+    for title, when in times[:15]:
+        print(f"  {as_local(when):%a %d %b %H:%M}  {title}")
+    if len(times) > 15:
+        print(f"  ... and {len(times) - 15} more")
+    print(f"{len(times)} parts in the queue for '{args.channel}'.")
+    if missing:
+        print(f"[NOTE] {len(missing)} posted parts can't be made again (video file deleted):")
+        for title in missing[:10]:
+            print(f"  {title}")
+    return 0
+
+
 def cmd_cleanup(args: argparse.Namespace) -> int:
     from autoreel.publish.maintenance import cleanup_posted
 
@@ -1272,6 +1314,14 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("render-upcoming", help="render parts that will be posted soon")
     p.set_defaults(func=cmd_render_upcoming)
+
+    p = sub.add_parser("restart-channel", help="post a whole channel again from Part 1")
+    p.add_argument("channel", help="channel key, e.g. hindi")
+    p.add_argument("--yes", action="store_true", help="really do it")
+    p.set_defaults(func=cmd_restart_channel)
+
+    p = sub.add_parser("retry-failed", help="put failed posts back in the queue, due now")
+    p.set_defaults(func=cmd_retry_failed)
 
     p = sub.add_parser("cleanup", help="delete files of clips posted a few days ago")
     p.set_defaults(func=cmd_cleanup)
