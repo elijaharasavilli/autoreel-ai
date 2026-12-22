@@ -80,7 +80,7 @@ def test_runner_runs_cli_in_background(app_env):
             runner.start("abc", "Again", ["list"])
         else:
             raise RuntimeError("already finished; nothing to compare")
-    for _ in range(100):
+    for _ in range(600):  # up to 60 s: a busy laptop starts Python slowly
         if not task.running:
             break
         time.sleep(0.1)
