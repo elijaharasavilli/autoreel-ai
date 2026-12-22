@@ -19,6 +19,7 @@ import argparse
 import json
 import logging
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Callable
@@ -58,11 +59,20 @@ def _write_json(path: Path, data) -> None:
     tmp.replace(path)
 
 
+def _retry_after(exc) -> float:
+    """Seconds Telegram asks us to wait (its JSON says parameters.retry_after), at most a minute."""
+    try:
+        wait = json.loads(exc.read().decode("utf-8"))["parameters"]["retry_after"]
+    except (ValueError, KeyError, TypeError, OSError):
+        wait = 5
+    return min(float(wait), 60.0)
+
+
 class Telegram:
     """Just enough to send messages (the laptop keeps answering commands)."""
 
-    def __init__(self, token: str = "", chat_id: str = "") -> None:
-        self.token, self.chat_id = token, chat_id
+    def __init__(self, token: str = "", chat_id: str = "", sleep=time.sleep) -> None:
+        self.token, self.chat_id, self.sleep = token, chat_id, sleep
 
     def send(self, text: str) -> None:
         if not self.token or not self.chat_id:
@@ -70,12 +80,21 @@ class Telegram:
         data = urllib.parse.urlencode(
             {"chat_id": self.chat_id, "text": text[:4000], "disable_web_page_preview": "true"}
         ).encode("utf-8")
-        try:
-            urllib.request.urlopen(
-                f"https://api.telegram.org/bot{self.token}/sendMessage", data=data, timeout=30
-            ).read()
-        except OSError as exc:
-            log.warning("Telegram message not sent: %s", exc)
+        url = f"https://api.telegram.org/bot{self.token}/sendMessage"
+        for attempt in range(3):
+            try:
+                urllib.request.urlopen(url, data=data, timeout=30).read()
+                return
+            except urllib.error.HTTPError as exc:
+                if exc.code != 429 or attempt == 2:  # only "too many requests" is worth waiting for
+                    log.warning("Telegram message not sent: %s", exc)
+                    return
+                self.sleep(_retry_after(exc))
+            except OSError as exc:
+                if attempt == 2:
+                    log.warning("Telegram message not sent: %s", exc)
+                    return
+                self.sleep(2 * (attempt + 1))
 
 
 class RelayServer:

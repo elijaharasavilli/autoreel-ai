@@ -6,6 +6,8 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from sqlalchemy.exc import SQLAlchemyError
+
 from autoreel.config import Settings, get_settings
 from autoreel.database import session_scope
 from autoreel.jobs import update_active_job
@@ -54,7 +56,13 @@ def rules_for_video(video_id: str, settings: Settings) -> DurationRules:
         from autoreel.publish.account import account_for_video
 
         account = account_for_video(video_id, settings)
-    except Exception:  # no accounts yet, or an older database
+    except (
+        SQLAlchemyError,
+        OSError,
+        ValueError,
+        KeyError,
+    ) as exc:  # no accounts yet, or an older database
+        log.warning("Using the default part lengths (no account settings: %s)", exc)
         account = None
     if account is None or not account.clip_max_seconds:
         return rules

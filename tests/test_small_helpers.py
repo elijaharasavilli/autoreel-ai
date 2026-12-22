@@ -34,3 +34,40 @@ def test_worker_waits_politely_when_nothing_is_connected(monkeypatch):
     monkeypatch.setattr(worker, "list_accounts", lambda: [])
     worker.worker_loop(once=True, printer=printed.append)
     assert printed[-1] == "[WAIT] Instagram is not connected. Run: ig-connect"
+
+
+def test_cloud_telegram_waits_when_told_too_many_requests(monkeypatch):
+    import io
+    import urllib.error
+
+    from autoreel.relay import server
+
+    calls, waits = [], []
+
+    def fake_urlopen(url, data=None, timeout=None):
+        calls.append(url)
+        if len(calls) == 1:
+            body = io.BytesIO(b'{"ok":false,"parameters":{"retry_after":7}}')
+            raise urllib.error.HTTPError(url, 429, "Too Many Requests", {}, body)
+        return io.BytesIO(b'{"ok":true}')
+
+    monkeypatch.setattr(server.urllib.request, "urlopen", fake_urlopen)
+    server.Telegram("T", "1", sleep=waits.append).send("hello")
+    assert len(calls) == 2 and waits == [7.0]
+
+
+def test_cloud_telegram_gives_up_on_other_errors(monkeypatch):
+    import io
+    import urllib.error
+
+    from autoreel.relay import server
+
+    calls = []
+
+    def fake_urlopen(url, data=None, timeout=None):
+        calls.append(url)
+        raise urllib.error.HTTPError(url, 400, "Bad Request", {}, io.BytesIO(b"{}"))
+
+    monkeypatch.setattr(server.urllib.request, "urlopen", fake_urlopen)
+    server.Telegram("T", "1", sleep=lambda s: None).send("hello")
+    assert len(calls) == 1
