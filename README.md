@@ -9,9 +9,9 @@ cuts it into parts that each end on a cliffhanger, writes the captions, renders 
 with subtitles and covers, and posts them on time by itself. It runs on a normal laptop, with
 local AI, for free.
 
-## Demo
+## Demo video
 
-https://github.com/user-attachments/assets/147ff89b-4e7c-4258-9719-8d13b31c5543
+https://github.com/user-attachments/assets/eddad228-fdc9-4c83-9442-5beeba317cd4
 
 ## Results
 
