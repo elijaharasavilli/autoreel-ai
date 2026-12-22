@@ -126,11 +126,7 @@ def run_ffprobe(path: Path) -> dict[str, Any]:
         raise InvalidVideoError(f"FFprobe returned unreadable output for {path.name}") from exc
 
 
-def parse_probe(data: dict[str, Any], path: Path) -> VideoInfo:
-    """Convert raw FFprobe JSON into a clean VideoInfo object."""
-    streams = data.get("streams") or []
-    fmt = data.get("format") or {}
-
+def _main_video_stream(streams: list, path: Path) -> dict:
     video_streams = [
         s
         for s in streams
@@ -138,27 +134,32 @@ def parse_probe(data: dict[str, Any], path: Path) -> VideoInfo:
     ]
     if not video_streams:
         raise InvalidVideoError(f"{path.name} has no video stream")
-    video = video_streams[0]
+    return video_streams[0]
 
-    duration = _to_float(fmt.get("duration")) or _to_float(video.get("duration")) or 0.0
-    if duration <= 0:
-        raise InvalidVideoError(f"{path.name} has no readable duration")
 
+def _size_on_screen(video: dict, path: Path) -> tuple[int, int, int]:
+    """(width, height as shown, rotation): a phone video turned 90 degrees swaps them."""
     coded_w = _to_int(video.get("width")) or 0
     coded_h = _to_int(video.get("height")) or 0
     if coded_w <= 0 or coded_h <= 0:
         raise InvalidVideoError(f"{path.name} has no readable resolution")
-
     rotation = _rotation(video)
     width, height = (coded_h, coded_w) if rotation in (90, 270) else (coded_w, coded_h)
+    return width, height, rotation
 
+
+def _frame_rate(video: dict) -> tuple[float, bool]:
+    """(frames per second, is the frame rate variable?)"""
     real_rate = parse_fraction(video.get("r_frame_rate"))
     avg_rate = parse_fraction(video.get("avg_frame_rate"))
     fps = avg_rate or real_rate
     is_vfr = bool(real_rate and avg_rate and abs(real_rate - avg_rate) / real_rate > 0.01)
+    return fps, is_vfr
 
+
+def _audio_tracks(streams: list) -> list[AudioTrack]:
     audio_streams = [s for s in streams if s.get("codec_type") == "audio"]
-    audio_tracks = [
+    return [
         AudioTrack(
             index=i,
             codec=s.get("codec_name"),
@@ -169,10 +170,20 @@ def parse_probe(data: dict[str, Any], path: Path) -> VideoInfo:
         for i, s in enumerate(audio_streams)
     ]
 
+
+def parse_probe(data: dict[str, Any], path: Path) -> VideoInfo:
+    """Convert raw FFprobe JSON into a clean VideoInfo object."""
+    streams = data.get("streams") or []
+    fmt = data.get("format") or {}
+    video = _main_video_stream(streams, path)
+    duration = _to_float(fmt.get("duration")) or _to_float(video.get("duration")) or 0.0
+    if duration <= 0:
+        raise InvalidVideoError(f"{path.name} has no readable duration")
+    width, height, rotation = _size_on_screen(video, path)
+    fps, is_vfr = _frame_rate(video)
     size = _to_int(fmt.get("size"))
     if size is None:
         size = path.stat().st_size if path.exists() else 0
-
     return VideoInfo(
         path=str(path),
         format_name=fmt.get("format_name", "unknown"),
@@ -185,7 +196,7 @@ def parse_probe(data: dict[str, Any], path: Path) -> VideoInfo:
         fps=round(fps, 3),
         is_variable_frame_rate=is_vfr,
         video_codec=video.get("codec_name", "unknown"),
-        audio_tracks=audio_tracks,
+        audio_tracks=_audio_tracks(streams),
     )
 
 

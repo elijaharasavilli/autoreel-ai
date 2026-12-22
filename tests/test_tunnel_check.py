@@ -84,7 +84,7 @@ def test_tunnel_errors_get_more_tries():
 def test_retry_failed_puts_failed_posts_back(app_env):
     from autoreel.database import session_scope
     from autoreel.models import PostStatus, ScheduledPost
-    from autoreel.publish.publisher import retry_failed
+    from autoreel.publish.queue_fix import retry_failed
     from tests.test_rearrange import _series
 
     _series("v1", "F-Rank Trash", datetime.now(UTC) - timedelta(days=3), parts=4, published=2)
@@ -106,7 +106,7 @@ def test_restart_channel_starts_again_from_part_1(app_env, tmp_path, monkeypatch
     from autoreel.database import session_scope
     from autoreel.models import PostStatus, ScheduledPost, Video
     from autoreel.publish import account
-    from autoreel.publish.publisher import restart_channel
+    from autoreel.publish.queue_fix import restart_channel
     from tests.test_rearrange import _series
 
     created = datetime.now(UTC) - timedelta(days=3)
@@ -139,7 +139,7 @@ def test_restart_channel_starts_again_from_part_1(app_env, tmp_path, monkeypatch
 
 def test_restart_channel_keeps_parts_whose_video_is_gone(app_env, monkeypatch):
     from autoreel.publish import account
-    from autoreel.publish.publisher import restart_channel
+    from autoreel.publish.queue_fix import restart_channel
     from tests.test_rearrange import _series
 
     _series("hin", "Gone Story", datetime.now(UTC) - timedelta(days=9), parts=2, published=2)
@@ -154,7 +154,7 @@ def test_old_failed_result_does_not_undo_a_retry(app_env):
 
     from autoreel.database import session_scope
     from autoreel.models import PostStatus, RelayJob, ScheduledPost
-    from autoreel.publish.publisher import retry_failed
+    from autoreel.publish.queue_fix import retry_failed
     from autoreel.relay.handover import sync_results
     from tests.test_rearrange import _series
 

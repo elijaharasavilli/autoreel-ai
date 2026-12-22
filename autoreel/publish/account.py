@@ -184,18 +184,7 @@ def remove_account(key: str, settings: Settings | None = None) -> None:
 _KEPT_ON_SWAP = ("key", "language", "caption_language")
 
 
-def swap_accounts(first: str, second: str, settings: Settings | None = None) -> list[str]:
-    """Fix two accounts set up the wrong way round (e.g. the Hindi channel saved as
-    'telugu'). The folder names and languages stay; the Instagram accounts behind them
-    (ID, @name, token, label, times) trade places. Every video goes on posting to the
-    same real Instagram account as before, and waiting inbox files move with it.
-    Returns what was done, line by line."""
-    import shutil
-
-    from autoreel.database import session_scope
-    from autoreel.models import VideoAccount
-
-    settings = settings or get_settings()
+def _two_accounts(first: str, second: str, settings: Settings):
     a, b = get_account(first, settings), get_account(second, settings)
     if a is None or b is None:
         missing = first if a is None else second
@@ -204,6 +193,10 @@ def swap_accounts(first: str, second: str, settings: Settings | None = None) -> 
         raise InstagramError("Give two different accounts.")
     if a.platform != b.platform:
         raise InstagramError("Only two Instagram accounts (or two YouTube channels) can swap.")
+    return a, b
+
+
+def _swap_saved(a, b, settings: Settings) -> None:
     da, db = _to_dict(a), _to_dict(b)
     new_a = {**db, **{k: da[k] for k in _KEPT_ON_SWAP}}
     new_b = {**da, **{k: db[k] for k in _KEPT_ON_SWAP}}
@@ -214,39 +207,66 @@ def swap_accounts(first: str, second: str, settings: Settings | None = None) -> 
     ]
     _write(data, settings)
 
-    moved_videos = 0
+
+def _swap_videos(key_a: str, key_b: str) -> int:
+    from autoreel.database import session_scope
+    from autoreel.models import VideoAccount
+
+    other = {key_a: key_b, key_b: key_a}
+    moved = 0
     with session_scope() as session:
         for row in session.query(VideoAccount).all():
-            if row.account_key == a.key:
-                row.account_key, moved_videos = b.key, moved_videos + 1
-            elif row.account_key == b.key:
-                row.account_key, moved_videos = a.key, moved_videos + 1
+            if row.account_key in other:
+                row.account_key = other[row.account_key]
+                moved += 1
+    return moved
 
-    # Files still waiting in the two inbox folders follow their real account too.
-    folder_a, folder_b = settings.inbox_dir / a.key, settings.inbox_dir / b.key
-    swap = settings.inbox_dir / f".swap-{a.key}"
-    moved_files = 0
-    for folder in (folder_a, folder_b):
+
+def _swap_inbox(key_a: str, key_b: str, settings: Settings) -> int:
+    """Files still waiting in the two inbox folders follow their real account too."""
+    import shutil
+
+    folder_a, folder_b = settings.inbox_dir / key_a, settings.inbox_dir / key_b
+    swap = settings.inbox_dir / f".swap-{key_a}"
+    for folder in (folder_a, folder_b, swap):
         folder.mkdir(parents=True, exist_ok=True)
-    swap.mkdir(parents=True, exist_ok=True)
+    moved = 0
     for path in list(folder_a.iterdir()):
         if path.is_file():
             shutil.move(str(path), swap / path.name)
     for path in list(folder_b.iterdir()):
         if path.is_file():
             shutil.move(str(path), folder_a / path.name)
-            moved_files += 1
+            moved += 1
     for path in list(swap.iterdir()):
         shutil.move(str(path), folder_b / path.name)
-        moved_files += 1
+        moved += 1
     swap.rmdir()
+    return moved
 
-    a2, b2 = get_account(a.key, settings), get_account(b.key, settings)
+
+def _now_line(key: str, settings: Settings) -> str:
+    acc = get_account(key, settings)
+    return (
+        f"{acc.key}: now @{acc.username} ({acc.name}), {LANGUAGES.get(acc.language, acc.language)} "
+        f"videos, posts at {acc.times(settings)}"
+    )
+
+
+def swap_accounts(first: str, second: str, settings: Settings | None = None) -> list[str]:
+    """Fix two accounts set up the wrong way round (e.g. the Hindi channel saved as
+    'telugu'). The folder names and languages stay; the Instagram accounts behind them
+    (ID, @name, token, label, times) trade places. Every video goes on posting to the
+    same real Instagram account as before, and waiting inbox files move with it.
+    Returns what was done, line by line."""
+    settings = settings or get_settings()
+    a, b = _two_accounts(first, second, settings)
+    _swap_saved(a, b, settings)
+    moved_videos = _swap_videos(a.key, b.key)
+    moved_files = _swap_inbox(a.key, b.key, settings)
     return [
-        f"{a2.key}: now @{a2.username} ({a2.name}), {LANGUAGES.get(a2.language, a2.language)} "
-        f"videos, posts at {a2.times(settings)}",
-        f"{b2.key}: now @{b2.username} ({b2.name}), {LANGUAGES.get(b2.language, b2.language)} "
-        f"videos, posts at {b2.times(settings)}",
+        _now_line(a.key, settings),
+        _now_line(b.key, settings),
         f"{moved_videos} video(s) keep posting to the same Instagram account as before.",
         f"{moved_files} waiting inbox file(s) moved to the matching folder.",
     ]
@@ -259,6 +279,37 @@ def load_account(settings: Settings | None = None) -> Account | None:
 
 def _make_client(client_cls, token: str, settings: Settings, host: str):
     return client_cls(token, settings.instagram_api_version, host=host)
+
+
+def _who_is_it(client, account_id: str) -> tuple[str, str]:
+    """(Instagram user ID, @name) for this token."""
+    if account_id:
+        info = client.account_info(account_id)
+        return str(info.get("id", account_id)), info.get("username", "")
+    if client.uses_instagram_login:
+        me = client.me()
+        return str(me["user_id"]), me.get("username", "")
+    found = client.find_instagram_accounts()
+    if len(found) != 1:
+        raise InstagramError(
+            "Could not find the Instagram account ID automatically. Add "
+            "AUTOREEL_INSTAGRAM_ACCOUNT_ID to .env, or give it with --ig-id "
+            "(Meta Business settings -> Accounts -> Instagram accounts shows the ID)."
+        )
+    return str(found[0]["id"]), found[0].get("username", "")
+
+
+def _token_and_id(token, account_id, existing, key, settings: Settings) -> tuple[str, str]:
+    token = (token or (existing.access_token if existing and key else "") or "").strip()
+    token = token or settings.instagram_access_token.strip()
+    account_id = (account_id or "").strip()
+    if not account_id and not key:
+        account_id = settings.instagram_account_id.strip()
+    if not token:
+        raise InstagramError(
+            "No token given. Put AUTOREEL_INSTAGRAM_ACCESS_TOKEN in .env or paste it."
+        )
+    return token, account_id
 
 
 def connect(
@@ -277,47 +328,18 @@ def connect(
     """
     settings = settings or get_settings()
     existing = get_account(key, settings) if key else default_account(settings)
-    token = (token or (existing.access_token if existing and key else "") or "").strip()
-    token = token or settings.instagram_access_token.strip()
-    account_id = (account_id or "").strip()
-    if not account_id and not key:
-        account_id = settings.instagram_account_id.strip()
+    token, account_id = _token_and_id(token, account_id, existing, key, settings)
     host = settings.instagram_api_host
-    if not token:
-        raise InstagramError(
-            "No token given. Put AUTOREEL_INSTAGRAM_ACCESS_TOKEN in .env or paste it."
-        )
     client = _make_client(client_cls, token, settings, host)
-
-    if account_id:
-        info = client.account_info(account_id)
-        user_id, username = str(info.get("id", account_id)), info.get("username", "")
-    elif client.uses_instagram_login:
-        me = client.me()
-        user_id, username = str(me["user_id"]), me.get("username", "")
-    else:
-        found = client.find_instagram_accounts()
-        if len(found) != 1:
-            raise InstagramError(
-                "Could not find the Instagram account ID automatically. Add "
-                "AUTOREEL_INSTAGRAM_ACCOUNT_ID to .env, or give it with --ig-id "
-                "(Meta Business settings -> Accounts -> Instagram accounts shows the ID)."
-            )
-        user_id, username = str(found[0]["id"]), found[0].get("username", "")
+    user_id, username = _who_is_it(client, account_id)
 
     if existing and (key is None or existing.key == key):
         base = existing
     else:
         base = Account(
-            user_id,
-            username,
-            token,
-            datetime.now(UTC),
-            host,
-            key=key or "english",
-            label=label,
-            language=language,
-        )
+            user_id, username, token, datetime.now(UTC), host,
+            key=key or "english", label=label, language=language,
+        )  # fmt: skip
     base.user_id, base.username, base.access_token = user_id, username, token
     base.saved_at, base.host = datetime.now(UTC), host
     if key:

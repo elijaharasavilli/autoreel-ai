@@ -142,60 +142,89 @@ def stats_text() -> str:
     )
 
 
-def handle_command(text: str, settings: Settings) -> str:
-    command = text.strip().split()[0].split("@")[0].lower() if text.strip() else ""
-    if command == "/pause":
-        from autoreel.relay.handover import push_pause_state
+def _pause(args: str, settings: Settings) -> str:
+    from autoreel.relay.handover import push_pause_state
 
-        update_state(settings, paused=True)
-        note = push_pause_state(settings)
-        return "Paused. Nothing will be posted or processed until /resume." + note
-    if command == "/resume":
-        from autoreel.relay.handover import push_pause_state
+    update_state(settings, paused=True)
+    note = push_pause_state(settings)
+    return "Paused. Nothing will be posted or processed until /resume." + note
 
-        update_state(settings, paused=False)
-        return "Running again." + push_pause_state(settings)
-    if command == "/status":
-        return status_text(settings)
-    if command == "/queue":
-        return queue_text()
-    args = " ".join(text.split()[1:])
-    if command in ("/delete", "/confirm", "/cancel", "/drafts", "/postdraft", "/dropdraft"):
+
+def _resume(args: str, settings: Settings) -> str:
+    from autoreel.relay.handover import push_pause_state
+
+    update_state(settings, paused=False)
+    return "Running again." + push_pause_state(settings)
+
+
+def _cancel_delete(args: str, settings: Settings) -> str:
+    update_state(settings, pending_delete=None)
+    return "OK, nothing deleted."
+
+
+def _drafts(action: str):
+    """A command that runs one function of autoreel.publish.drafts."""
+
+    def run(args: str, settings: Settings) -> str:
         from autoreel.publish import drafts
 
-        if command == "/delete":
+        if action == "ask_to_delete":
             return drafts.ask_to_delete(args, settings)
-        if command == "/confirm":
+        if action == "confirm_delete":
             return drafts.confirm_delete(settings)
-        if command == "/cancel":
-            update_state(settings, pending_delete=None)
-            return "OK, nothing deleted."
-        if command == "/drafts":
+        if action == "drafts_text":
             return drafts.drafts_text()
-        if command == "/postdraft":
-            return drafts.post_draft_command(args)
-        return drafts.drop_draft_command(args)
-    if command == "/rearrange":
-        from autoreel.publish.scheduler import rearrange_waiting
+        return getattr(drafts, action)(args)
 
-        results = rearrange_waiting()
-        if not results:
-            return "Nothing waiting to be posted."
-        lines = [f"- {when:%a %d %b %H:%M}  {title}" for title, when in results[:8]]
-        more = f"\n...and {len(results) - 8} more" if len(results) > 8 else ""
-        return "Rearranged from tomorrow:\n" + "\n".join(lines) + more
-    if command in ("/postnow", "/post"):
-        if is_paused(settings):
-            return "AutoReel is paused. Send /resume first, then /postnow."
-        from autoreel.publish.scheduler import post_next_now
+    return run
 
-        _, message = post_next_now(" ".join(text.split()[1:]))
-        return message
-    if command == "/stats":
-        return stats_text()
-    if command == "/report":
-        return build_weekly_text(settings=settings)
-    return HELP
+
+def _rearrange(args: str, settings: Settings) -> str:
+    from autoreel.publish.scheduler import rearrange_waiting
+
+    results = rearrange_waiting()
+    if not results:
+        return "Nothing waiting to be posted."
+    lines = [f"- {when:%a %d %b %H:%M}  {title}" for title, when in results[:8]]
+    more = f"\n...and {len(results) - 8} more" if len(results) > 8 else ""
+    return "Rearranged from tomorrow:\n" + "\n".join(lines) + more
+
+
+def _post_now(args: str, settings: Settings) -> str:
+    if is_paused(settings):
+        return "AutoReel is paused. Send /resume first, then /postnow."
+    from autoreel.publish.scheduler import post_next_now
+
+    _, message = post_next_now(args)
+    return message
+
+
+COMMANDS = {
+    "/pause": _pause,
+    "/resume": _resume,
+    "/status": lambda args, settings: status_text(settings),
+    "/queue": lambda args, settings: queue_text(),
+    "/delete": _drafts("ask_to_delete"),
+    "/confirm": _drafts("confirm_delete"),
+    "/cancel": _cancel_delete,
+    "/drafts": _drafts("drafts_text"),
+    "/postdraft": _drafts("post_draft_command"),
+    "/dropdraft": _drafts("drop_draft_command"),
+    "/rearrange": _rearrange,
+    "/postnow": _post_now,
+    "/post": _post_now,
+    "/stats": lambda args, settings: stats_text(),
+    "/report": lambda args, settings: build_weekly_text(settings=settings),
+}
+
+
+def handle_command(text: str, settings: Settings) -> str:
+    """Answer one Telegram command, like /pause or /postnow Part 3."""
+    command = text.strip().split()[0].split("@")[0].lower() if text.strip() else ""
+    handler = COMMANDS.get(command)
+    if handler is None:
+        return HELP
+    return handler(" ".join(text.split()[1:]), settings)
 
 
 class Autopilot:
@@ -228,27 +257,34 @@ class Autopilot:
                 self.notify.send(f"{tag}Publishing now: {title} (takes 1-5 minutes)")
 
             for r in run_due(client, account.user_id, on_start=starting, account_key=account.key):
-                if r.status == "published":
-                    story = f"\nStory: {r.story}" if r.story else ""
-                    if r.comment:
-                        story += f"\nComment: {r.comment}"
-                    self.print(f"[POSTED] {tag}{r.title} {r.permalink or ''}{story}")
-                    self.notify.send(f"{tag}Posted: {r.title}\n{r.permalink or ''}{story}")
-                elif r.status == "failed":
-                    self.print(f"[FAILED] {tag}{r.title}: {r.message}")
-                    self.notify.send(f"{tag}Could not post: {r.title}\n{r.message[:300]}")
-                elif r.status == "retry" and "could not process" in r.message:
-                    self.print(f"[RETRY] {tag}{r.title}: {r.message}")
-                    self.notify.send(
-                        f"{tag}Instagram could not process {r.title}. "
-                        "AutoReel makes the video again and tries once more in about 15 minutes."
-                    )
-            try:
-                stats = collect_metrics(client, settings=self.settings, account_key=account.key)
-                if stats.collected:
-                    self.print(f"[STATS] {tag}updated {stats.collected} Reel(s)")
-            except InstagramError as exc:
-                self.print(f"[STATS] {tag}skipped: {exc}")
+                self._report(r, tag)
+            self._collect_stats(client, account, tag)
+
+    def _report(self, r, tag: str) -> None:
+        """Say on screen and on Telegram how one Instagram post went."""
+        if r.status == "published":
+            story = f"\nStory: {r.story}" if r.story else ""
+            if r.comment:
+                story += f"\nComment: {r.comment}"
+            self.print(f"[POSTED] {tag}{r.title} {r.permalink or ''}{story}")
+            self.notify.send(f"{tag}Posted: {r.title}\n{r.permalink or ''}{story}")
+        elif r.status == "failed":
+            self.print(f"[FAILED] {tag}{r.title}: {r.message}")
+            self.notify.send(f"{tag}Could not post: {r.title}\n{r.message[:300]}")
+        elif r.status == "retry" and "could not process" in r.message:
+            self.print(f"[RETRY] {tag}{r.title}: {r.message}")
+            self.notify.send(
+                f"{tag}Instagram could not process {r.title}. "
+                "AutoReel makes the video again and tries once more in about 15 minutes."
+            )
+
+    def _collect_stats(self, client, account, tag: str) -> None:
+        try:
+            stats = collect_metrics(client, settings=self.settings, account_key=account.key)
+            if stats.collected:
+                self.print(f"[STATS] {tag}updated {stats.collected} Reel(s)")
+        except InstagramError as exc:
+            self.print(f"[STATS] {tag}skipped: {exc}")
 
     def warn_late(self) -> None:
         """One Telegram message per post that missed its time (and why), so nothing waits
@@ -278,8 +314,8 @@ class Autopilot:
 
     def publish_due_youtube(self, account, tag: str) -> None:
         from autoreel.publish.account import youtube_client
-        from autoreel.publish.publisher import run_due_youtube
         from autoreel.publish.youtube import YouTubeError
+        from autoreel.publish.youtube_publisher import run_due_youtube
 
         try:
             client = youtube_client(account, self.settings)

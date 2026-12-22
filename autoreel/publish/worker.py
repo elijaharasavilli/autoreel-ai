@@ -16,6 +16,35 @@ from autoreel.publish.publisher import run_due
 log = logging.getLogger(__name__)
 
 
+def _post_youtube(account, printer) -> None:
+    from autoreel.publish.account import youtube_client
+    from autoreel.publish.youtube import YouTubeError
+    from autoreel.publish.youtube_publisher import run_due_youtube
+
+    try:
+        for r in run_due_youtube(youtube_client(account), account):
+            link = f" -> {r.permalink}" if r.permalink else ""
+            printer(f"[{r.status.upper()}] [YouTube] {r.title}{link}")
+    except YouTubeError as exc:
+        printer(f"[WAIT] {account.name}: {exc}")
+
+
+def _post_instagram(account, printer) -> None:
+    try:
+        client, account = get_client(account=account)
+        results = run_due(client, account.user_id, account_key=account.key)
+        stats = collect_metrics(client, account_key=account.key)
+    except InstagramError as exc:
+        printer(f"[WAIT] {account.name}: {exc}")
+        return
+    if stats.collected:
+        printer(f"[STATS] Updated numbers for {stats.collected} Reel(s)")
+    for r in results:
+        link = f" -> {r.permalink}" if r.permalink else ""
+        note = "" if r.status == "published" else f" {r.message}"
+        printer(f"[{r.status.upper()}] {r.title}{link}{note}")
+
+
 def worker_loop(interval: float = 60, once: bool = False, printer=print) -> None:
     printer("Publishing worker started. Press Ctrl+C to stop.")
     while True:
@@ -24,31 +53,8 @@ def worker_loop(interval: float = 60, once: bool = False, printer=print) -> None
             if not accounts:
                 raise InstagramError("Instagram is not connected. Run: ig-connect")
             for account in accounts:  # each account posts with its own token
-                if account.is_youtube:
-                    from autoreel.publish.account import youtube_client
-                    from autoreel.publish.publisher import run_due_youtube
-                    from autoreel.publish.youtube import YouTubeError
-
-                    try:
-                        for r in run_due_youtube(youtube_client(account), account):
-                            link = f" -> {r.permalink}" if r.permalink else ""
-                            printer(f"[{r.status.upper()}] [YouTube] {r.title}{link}")
-                    except YouTubeError as exc:
-                        printer(f"[WAIT] {account.name}: {exc}")
-                    continue
-                try:
-                    client, account = get_client(account=account)
-                    results = run_due(client, account.user_id, account_key=account.key)
-                    stats = collect_metrics(client, account_key=account.key)
-                except InstagramError as exc:
-                    printer(f"[WAIT] {account.name}: {exc}")
-                    continue
-                if stats.collected:
-                    printer(f"[STATS] Updated numbers for {stats.collected} Reel(s)")
-                for r in results:
-                    link = f" -> {r.permalink}" if r.permalink else ""
-                    note = "" if r.status == "published" else f" {r.message}"
-                    printer(f"[{r.status.upper()}] {r.title}{link}{note}")
+                post = _post_youtube if account.is_youtube else _post_instagram
+                post(account, printer)
         except InstagramError as exc:
             printer(f"[WAIT] {exc}")
         except Exception as exc:  # never let one bad moment stop the worker

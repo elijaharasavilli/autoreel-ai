@@ -38,7 +38,9 @@ class RenderSettings(BaseModel):
     def fingerprint(self, *extra: object) -> str:
         """Short id of these settings plus the clip, to skip identical re-renders."""
         payload = json.dumps([RENDER_VERSION, self.model_dump(), *map(str, extra)], sort_keys=True)
-        return hashlib.sha1(payload.encode("utf-8")).hexdigest()[:12]
+        # a cache key, not security: same value as before, so no clip is rendered again
+        digest = hashlib.sha1(payload.encode("utf-8"), usedforsecurity=False)
+        return digest.hexdigest()[:12]
 
 
 def settings_from_config(settings: Settings | None = None, **overrides) -> RenderSettings:

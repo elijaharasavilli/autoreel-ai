@@ -128,7 +128,7 @@ def list_drafts() -> list[tuple[str, str]]:
 
 def post_draft(post_id: str) -> None:
     """Back in the queue right away; rendered again with the current settings and caption."""
-    from autoreel.publish.publisher import repost
+    from autoreel.publish.queue_fix import repost
 
     repost(post_id)
 

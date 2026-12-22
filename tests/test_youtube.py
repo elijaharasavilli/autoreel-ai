@@ -21,8 +21,8 @@ from autoreel.publish.account import (
     youtube_accounts,
 )
 from autoreel.publish.instagram import InstagramError
-from autoreel.publish.publisher import publish_youtube_post, run_due_youtube
 from autoreel.publish.scheduler import schedule_clips
+from autoreel.publish.youtube_publisher import publish_youtube_post, run_due_youtube
 from autoreel.relay.handover import handover, push_config, sync_results
 from autoreel.relay.server import RelayServer
 from autoreel.relay.transport import LocalTransport
@@ -314,3 +314,43 @@ def test_cloud_server_uploads_to_youtube_and_laptop_syncs(channel, tmp_path, mon
     with session_scope() as session:
         post = session.get(ScheduledPost, channel["posts"][0])
         assert post.status == PostStatus.PUBLISHED and post.permalink == "https://youtu.be/vid1"
+
+
+def test_sign_in_catches_googles_answer_in_the_local_server(monkeypatch):
+    import threading
+    import urllib.parse
+    import urllib.request
+
+    def press_allow(url):
+        query = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)
+        back = f"{query['redirect_uri'][0]}/?code=ONE-TIME&state={query['state'][0]}"
+        direct = urllib.request.build_opener(urllib.request.ProxyHandler({}))  # straight to this PC
+        threading.Thread(target=lambda: direct.open(back, timeout=5).read()).start()
+
+    sent = {}
+
+    def token_answer(url, form):
+        sent.update(form)
+        return {"refresh_token": "KEEP", "access_token": "NOW"}
+
+    monkeypatch.setattr(yt, "_post_form", token_answer)
+    tokens = yt.authorize_in_browser("id", "secret", open_browser=press_allow, timeout=10,
+                                     printer=lambda *a: None)  # fmt: skip
+    assert tokens["refresh_token"] == "KEEP"
+    assert sent["code"] == "ONE-TIME" and sent["code_verifier"]
+
+
+def test_sign_in_stops_when_the_answer_is_not_ours(monkeypatch):
+    import threading
+    import urllib.parse
+    import urllib.request
+
+    def wrong_state(url):
+        query = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)
+        back = f"{query['redirect_uri'][0]}/?code=X&state=someone-else"
+        direct = urllib.request.build_opener(urllib.request.ProxyHandler({}))  # straight to this PC
+        threading.Thread(target=lambda: direct.open(back, timeout=5).read()).start()
+
+    with pytest.raises(yt.YouTubeError, match="did not match"):
+        yt.authorize_in_browser("id", "secret", open_browser=wrong_state, timeout=10,
+                                printer=lambda *a: None)  # fmt: skip

@@ -125,24 +125,79 @@ def _compare_groups(data: pd.DataFrame, column: str, label: str) -> Advice | Non
     return Advice(f"Best {label}: {best}", detail, n, _strength(n))
 
 
-def build_report() -> AnalyticsReport:
-    table = build_table()
-    if table.empty:
-        return AnalyticsReport(table, {}, notes=["No published Reels yet."])
-
-    data = table[table["collected"] & table["views"].notna()]
-    totals = {
+def _totals(table, data) -> dict:
+    rates = data["engagement_rate"]
+    return {
         "posts": float(len(table)),
         "views": float(data["views"].sum()),
         "likes": float(data["likes"].fillna(0).sum()),
         "saved": float(data["saved"].fillna(0).sum()),
         "shares": float(data["shares"].fillna(0).sum()),
-        "median_engagement_rate": float(data["engagement_rate"].median())
-        if data["engagement_rate"].notna().any()
-        else 0.0,
+        "median_engagement_rate": float(rates.median()) if rates.notna().any() else 0.0,
     }
-    report = AnalyticsReport(table, totals)
 
+
+def _watch_advice(data) -> Advice | None:
+    watched = data[data["watch_ratio"].notna() & (data["watch_ratio"] > 0)]
+    if len(watched) < MIN_POSTS:
+        return None
+    ratio = watched["watch_ratio"].median()
+    n = len(watched)
+    if ratio < 0.4:
+        return Advice(
+            "Viewers leave early",
+            f"On average people watch {ratio:.0%} of each clip. Try stronger hooks in the "
+            "first 3 seconds, or a shorter preferred length.",
+            n,
+            _strength(n),
+        )
+    if ratio > 0.7:
+        return Advice(
+            "People watch to the end",
+            f"Viewers watch {ratio:.0%} of each clip on average. You can try slightly "
+            "longer clips.",
+            n,
+            _strength(n),
+        )
+    return None
+
+
+def _score_advice(data) -> Advice | None:
+    scored = data[data["ai_score"].notna()]
+    if len(scored) < MIN_POSTS:
+        return None
+    # Spearman = Pearson correlation of the ranks (no SciPy needed)
+    corr = scored["ai_score"].rank().corr(scored["views"].rank())
+    if not pd.notna(corr):
+        return None
+    if corr > 0.5:
+        verdict = "predicts views well"
+    elif corr > 0.2:
+        verdict = "partly predicts views"
+    else:
+        verdict = "does not predict views yet"
+    return Advice(
+        "How good is the AI clip score?",
+        f"The planner's engagement score {verdict} (rank correlation {corr:.2f}).",
+        len(scored),
+        _strength(len(scored)),
+    )
+
+
+GROUPS = [
+    ("time_of_day", "posting time"),
+    ("length", "clip length"),
+    ("kind", "clip type"),
+    ("category", "category"),
+]
+
+
+def build_report() -> AnalyticsReport:
+    table = build_table()
+    if table.empty:
+        return AnalyticsReport(table, {}, notes=["No published Reels yet."])
+    data = table[table["collected"] & table["views"].notna()]
+    report = AnalyticsReport(table, _totals(table, data))
     if data.empty:
         report.notes.append(
             "Numbers not collected yet. Run: python -m autoreel.cli analytics-collect"
@@ -154,61 +209,9 @@ def build_report() -> AnalyticsReport:
             "because fewer posts are mostly luck, not patterns."
         )
         return report
-
-    for column, label in [
-        ("time_of_day", "posting time"),
-        ("length", "clip length"),
-        ("kind", "clip type"),
-        ("category", "category"),
-    ]:
-        advice = _compare_groups(data, column, label)
-        if advice:
-            report.advice.append(advice)
-
-    watched = data[data["watch_ratio"].notna() & (data["watch_ratio"] > 0)]
-    if len(watched) >= MIN_POSTS:
-        ratio = watched["watch_ratio"].median()
-        if ratio < 0.4:
-            report.advice.append(
-                Advice(
-                    "Viewers leave early",
-                    f"On average people watch {ratio:.0%} of each clip. Try stronger hooks in the "
-                    "first 3 seconds, or a shorter preferred length.",
-                    len(watched),
-                    _strength(len(watched)),
-                )
-            )
-        elif ratio > 0.7:
-            report.advice.append(
-                Advice(
-                    "People watch to the end",
-                    f"Viewers watch {ratio:.0%} of each clip on average. You can try slightly "
-                    "longer clips.",
-                    len(watched),
-                    _strength(len(watched)),
-                )
-            )
-
-    scored = data[data["ai_score"].notna()]
-    if len(scored) >= MIN_POSTS:
-        # Spearman = Pearson correlation of the ranks (no SciPy needed)
-        corr = scored["ai_score"].rank().corr(scored["views"].rank())
-        if pd.notna(corr):
-            verdict = (
-                "predicts views well"
-                if corr > 0.5
-                else "partly predicts views"
-                if corr > 0.2
-                else "does not predict views yet"
-            )
-            report.advice.append(
-                Advice(
-                    "How good is the AI clip score?",
-                    f"The planner's engagement score {verdict} (rank correlation {corr:.2f}).",
-                    len(scored),
-                    _strength(len(scored)),
-                )
-            )
+    found = [_compare_groups(data, column, label) for column, label in GROUPS]
+    found += [_watch_advice(data), _score_advice(data)]
+    report.advice.extend(a for a in found if a)
     if not report.advice:
         report.notes.append("No clear patterns yet: your posts perform similarly. Keep posting!")
     return report

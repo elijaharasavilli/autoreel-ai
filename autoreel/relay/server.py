@@ -25,7 +25,7 @@ from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-from autoreel.publish.instagram import InstagramClient, InstagramError
+from autoreel.publish.instagram import InstagramClient, InstagramError, wait_until_ready
 from autoreel.publish.tunnel import public_urls_for
 from autoreel.publish.youtube import YouTubeClient, YouTubeError, video_url
 
@@ -204,21 +204,107 @@ class RelayServer:
         return sorted(due, key=lambda item: item[1].get("scheduled_at", ""))
 
     def _wait_until_ready(self, client, container_id: str) -> None:
-        waited = 0.0
-        while True:
-            code, detail = client.container_status(container_id)
-            if code in ("FINISHED", "PUBLISHED"):
-                return
-            if code in ("ERROR", "EXPIRED"):
-                error = InstagramError(
-                    f"Instagram could not process the video ({code}: {detail})", transient=True
-                )
-                error.processing = True  # often a hiccup on Instagram's side: try once more
-                raise error
-            if waited >= self.max_wait:
-                raise InstagramError("Instagram is still processing the video.", transient=True)
-            self.sleep(self.poll_seconds)
-            waited += self.poll_seconds
+        wait_until_ready(client, container_id, self.sleep, self.poll_seconds, self.max_wait)
+
+    def _job_files(self, job_id: str, job: dict) -> tuple[Path, Path | None, Path | None]:
+        """(video, cover, story) as sent by the laptop; cover and story only if they exist."""
+        files_dir = self.folder / "files" / job_id
+        names = job.get("files") or {}
+        found = [files_dir / names[k] if names.get(k) else None for k in ("cover", "story")]
+        cover, story = (f if f and f.exists() else None for f in found)
+        return files_dir / names.get("video", "video.mp4"), cover, story
+
+    def _start(self, job: dict, state: dict, tg, message: str) -> None:
+        job["status"] = "publishing"
+        job["attempts"] = job.get("attempts", 0) + 1
+        self.save(state)
+        tg.send(message)
+
+    @staticmethod
+    def _published(job: dict, media_id: str, permalink: str | None) -> None:
+        job.update(
+            status="published",
+            media_id=media_id,
+            permalink=permalink,
+            published_at=now_utc().isoformat(),
+            message="Posted!",
+            next_try=None,
+        )
+
+    @staticmethod
+    def _failed(job: dict, exc: Exception, real_errors: tuple, tg, failed_text: str) -> None:
+        """Decide: try again later, or give up (and say so on Telegram)."""
+        transient = getattr(exc, "transient", False) or not isinstance(exc, real_errors)
+        if getattr(exc, "processing", False) and job["attempts"] > 1:
+            transient = False  # Instagram refused the same video twice
+        message = str(exc)[:1000]
+        limit = TUNNEL_ATTEMPTS if type(exc).__name__ == "TunnelError" else MAX_ATTEMPTS
+        if transient and job["attempts"] < limit:
+            job.update(
+                status="pending",
+                message=f"Will try again: {message}",
+                next_try=(now_utc() + RETRY_DELAY * job["attempts"]).isoformat(),
+            )
+        else:
+            job.update(status="failed", message=message)
+            tg.send(f"{failed_text}\n{message[:300]}")
+
+    def _upload_reel(self, client, ig_id: str, job: dict, files: list, config: dict):
+        """Reel (and Story) through public links.
+
+        Returns (Reel container, Story container, Story note).
+        """
+        _video, cover, story = files
+        kwargs = (
+            {"cloudflared": config.get("cloudflared", "cloudflared")}
+            if self.url_provider is public_urls_for
+            else {}
+        )
+        story_container, story_note = None, None
+        with self.url_provider([f for f in files if f], **kwargs) as urls:
+            container_id = client.create_reel(
+                ig_id,
+                urls[0],
+                job.get("caption", ""),
+                job.get("share_to_feed", True),
+                cover_url=urls[1] if cover else None,
+                thumb_offset_ms=1500,
+            )
+            job["container_id"] = container_id
+            self._wait_until_ready(client, container_id)
+            if story:
+                try:  # a Story problem never stops the Reel
+                    story_container = client.create_story(ig_id, urls[-1])
+                    self._wait_until_ready(client, story_container)
+                except InstagramError as exc:
+                    story_container, story_note = None, f"not posted ({exc})"
+        return container_id, story_container, story_note
+
+    def _post_to_instagram(self, job: dict, state: dict, account: dict, files: list, config):
+        """Everything after the claim. Returns the Story note."""
+        ig_id = account["user_id"]
+        client = self._client(account)
+        used, total = client.publishing_limit(ig_id)
+        if used >= total:
+            raise InstagramError(f"Daily Instagram limit reached ({used}/{total}).", transient=True)
+        container_id, story_container, story_note = self._upload_reel(
+            client, ig_id, job, files, config
+        )
+        media_id = client.publish(ig_id, container_id)
+        try:
+            permalink = client.media_info(media_id).get("permalink")
+        except InstagramError:
+            permalink = None
+        self._published(job, media_id, permalink)
+        if story_container:
+            try:
+                job["story_media_id"] = client.publish(ig_id, story_container)
+                story_note = "posted"
+            except InstagramError as exc:
+                story_note = f"not posted ({exc})"
+        job["story"] = story_note
+        job["comment"] = self._comment(client, job, state)
+        return story_note
 
     def publish(self, job_id: str, job: dict, state: dict, config: dict) -> None:
         tg = self._telegram(config)
@@ -232,92 +318,23 @@ class RelayServer:
         if account.get("platform") == "youtube":
             self.publish_youtube(job_id, job, state, config, account, tg, tag)
             return
-        files_dir = self.folder / "files" / job_id
-        names = job.get("files") or {}
-        video = files_dir / names.get("video", "video.mp4")
-        cover = files_dir / names["cover"] if names.get("cover") else None
-        story = files_dir / names["story"] if names.get("story") else None
+        video, cover, story = self._job_files(job_id, job)
         if not video.exists():
             job.update(status="failed", message="The video file is missing on the server")
             tg.send(f"{tag}Could not post: {job.get('title')}\n{job['message']}")
             return
-        cover = cover if cover and cover.exists() else None
-        story = story if story and story.exists() and config.get("also_story", True) else None
-
-        job["status"] = "publishing"
-        job["attempts"] = job.get("attempts", 0) + 1
-        self.save(state)
-        tg.send(f"{tag}Publishing now: {job.get('title')} (takes 1-5 minutes)")
-        ig_id = account["user_id"]
+        if not config.get("also_story", True):
+            story = None
+        self._start(job, state, tg, f"{tag}Publishing now: {job.get('title')} (takes 1-5 minutes)")
         try:
-            client = self._client(account)
-            used, total = client.publishing_limit(ig_id)
-            if used >= total:
-                raise InstagramError(f"Daily Instagram limit reached ({used}/{total}).",
-                                     transient=True)  # fmt: skip
-            files = [video] + ([cover] if cover else []) + ([story] if story else [])
-            kwargs = (
-                {"cloudflared": config.get("cloudflared", "cloudflared")}
-                if self.url_provider is public_urls_for
-                else {}
-            )
-            story_container, story_note = None, None
-            with self.url_provider(files, **kwargs) as urls:
-                container_id = client.create_reel(
-                    ig_id,
-                    urls[0],
-                    job.get("caption", ""),
-                    job.get("share_to_feed", True),
-                    cover_url=urls[1] if cover else None,
-                    thumb_offset_ms=1500,
-                )
-                job["container_id"] = container_id
-                self._wait_until_ready(client, container_id)
-                if story:
-                    try:  # a Story problem never stops the Reel
-                        story_container = client.create_story(ig_id, urls[-1])
-                        self._wait_until_ready(client, story_container)
-                    except InstagramError as exc:
-                        story_container, story_note = None, f"not posted ({exc})"
-            media_id = client.publish(ig_id, container_id)
-            try:
-                permalink = client.media_info(media_id).get("permalink")
-            except InstagramError:
-                permalink = None
-            job.update(
-                status="published",
-                media_id=media_id,
-                permalink=permalink,
-                published_at=now_utc().isoformat(),
-                message="Posted!",
-                next_try=None,
-            )
-            if story_container:
-                try:
-                    job["story_media_id"] = client.publish(ig_id, story_container)
-                    story_note = "posted"
-                except InstagramError as exc:
-                    story_note = f"not posted ({exc})"
-            job["story"] = story_note
-            job["comment"] = self._comment(client, job, state)
+            story_note = self._post_to_instagram(job, state, account, [video, cover, story], config)
             extra = f"\nStory: {story_note}" if story_note else ""
             extra += f"\nComment: {job['comment']}" if job.get("comment") else ""
-            tg.send(f"{tag}Posted: {job.get('title')}\n{permalink or ''}{extra}")
+            tg.send(f"{tag}Posted: {job.get('title')}\n{job.get('permalink') or ''}{extra}")
         except Exception as exc:  # decide: try again later, or give up
-            transient = getattr(exc, "transient", False) or not isinstance(exc, InstagramError)
-            if getattr(exc, "processing", False) and job["attempts"] > 1:
-                transient = False  # Instagram refused the same video twice
-            message = str(exc)[:1000]
-            limit = TUNNEL_ATTEMPTS if type(exc).__name__ == "TunnelError" else MAX_ATTEMPTS
-            if transient and job["attempts"] < limit:
-                job.update(
-                    status="pending",
-                    message=f"Will try again: {message}",
-                    next_try=(now_utc() + RETRY_DELAY * job["attempts"]).isoformat(),
-                )
-            else:
-                job.update(status="failed", message=message)
-                tg.send(f"{tag}Could not post: {job.get('title')}\n{message[:300]}")
+            self._failed(
+                job, exc, (InstagramError,), tg, f"{tag}Could not post: {job.get('title')}"
+            )
 
     def _youtube(self, account: dict, config: dict):
         if self.youtube_factory:
@@ -327,25 +344,35 @@ class RelayServer:
             keys.get("client_id", ""), keys.get("client_secret", ""), account["access_token"]
         )
 
-    def publish_youtube(self, job_id, job, state, config, account, tg, tag) -> None:
-        """Upload a long part to a YouTube channel (no tunnel, Story or comment)."""
-        files_dir = self.folder / "files" / job_id
-        names = job.get("files") or {}
-        video = files_dir / names.get("video", "video.mp4")
-        cover = files_dir / names["cover"] if names.get("cover") else None
-        if not video.exists():
-            job.update(status="failed", message="The video file is missing on the server")
-            tg.send(f"{tag}Could not post on YouTube: {job.get('title')}\n{job['message']}")
-            return
-        job["status"] = "publishing"
-        job["attempts"] = job.get("attempts", 0) + 1
-        self.save(state)
-        tg.send(f"{tag}Uploading to YouTube now: {job.get('title')}")
+    @staticmethod
+    def _youtube_description(job: dict, state: dict) -> str:
         description = job.get("description", "")
         before = state["jobs"].get(job.get("after_job") or "") or {}
         previous_url = job.get("previous_url") or before.get("permalink")
         if previous_url and previous_url not in description:
             description = f"{description}\n\nPrevious part: {previous_url}".strip()
+        return description
+
+    @staticmethod
+    def _thumbnail(client, video_id: str, cover: Path | None) -> str | None:
+        if not cover:
+            return None
+        try:
+            if client.set_thumbnail(video_id, cover):
+                return "thumbnail set"
+            return "thumbnail not set (verify the channel by phone)"
+        except YouTubeError as exc:
+            return f"thumbnail not set ({exc})"
+
+    def publish_youtube(self, job_id, job, state, config, account, tg, tag) -> None:
+        """Upload a long part to a YouTube channel (no tunnel, Story or comment)."""
+        video, cover, _story = self._job_files(job_id, job)
+        if not video.exists():
+            job.update(status="failed", message="The video file is missing on the server")
+            tg.send(f"{tag}Could not post on YouTube: {job.get('title')}\n{job['message']}")
+            return
+        self._start(job, state, tg, f"{tag}Uploading to YouTube now: {job.get('title')}")
+        description = self._youtube_description(job, state)
         try:
             client = self._youtube(account, config)
             video_id = client.upload(
@@ -359,41 +386,15 @@ class RelayServer:
                 sleep=self.sleep,
             )
             permalink = video_url(video_id)
-            job.update(
-                status="published",
-                media_id=video_id,
-                permalink=permalink,
-                published_at=now_utc().isoformat(),
-                message="Posted!",
-                next_try=None,
-            )
-            note = None
-            if cover and cover.exists():
-                try:
-                    note = (
-                        "thumbnail set"
-                        if client.set_thumbnail(video_id, cover)
-                        else "thumbnail not set (verify the channel by phone)"
-                    )
-                except YouTubeError as exc:
-                    note = f"thumbnail not set ({exc})"
+            self._published(job, video_id, permalink)
+            note = self._thumbnail(client, video_id, cover)
             if job.get("privacy", "private") != "public":
                 note = (note + "; " if note else "") + f"uploaded as {job.get('privacy')}"
             extra = f"\n{note}" if note else ""
             tg.send(f"{tag}Posted on YouTube: {job.get('title')}\n{permalink}{extra}")
         except Exception as exc:
-            transient = getattr(exc, "transient", False) or not isinstance(exc, YouTubeError)
-            message = str(exc)[:1000]
-            limit = TUNNEL_ATTEMPTS if type(exc).__name__ == "TunnelError" else MAX_ATTEMPTS
-            if transient and job["attempts"] < limit:
-                job.update(
-                    status="pending",
-                    message=f"Will try again: {message}",
-                    next_try=(now_utc() + RETRY_DELAY * job["attempts"]).isoformat(),
-                )
-            else:
-                job.update(status="failed", message=message)
-                tg.send(f"{tag}Could not post on YouTube: {job.get('title')}\n{message[:300]}")
+            failed = f"{tag}Could not post on YouTube: {job.get('title')}"
+            self._failed(job, exc, (YouTubeError,), tg, failed)
 
     def _comment(self, client, job: dict, state: dict) -> str | None:
         """On the previous part: 'Part N is out now!' (text written by the laptop)."""

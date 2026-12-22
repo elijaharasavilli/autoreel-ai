@@ -110,6 +110,57 @@ def _hex_to_rgb(color: str) -> tuple[int, int, int]:
         return (124, 58, 237)
 
 
+def _shade_and_bars(image: Image.Image, rgb: tuple) -> Image.Image:
+    """A soft dark band in the middle (so white text is always readable) and colour bars."""
+    width, height = image.size
+    overlay = Image.new("RGBA", image.size, (0, 0, 0, 0))
+    shade = ImageDraw.Draw(overlay)
+    top, bottom = int(height * 0.30), int(height * 0.70)
+    for y in range(top, bottom):
+        middle = (top + bottom) / 2
+        strength = 1 - abs(y - middle) / ((bottom - top) / 2)
+        shade.line([(0, y), (width, y)], fill=(0, 0, 0, int(150 * strength)))
+    # colored bars at the very top and bottom (series color)
+    bar = int(height * 0.025)
+    shade.rectangle([0, 0, width, bar], fill=(*rgb, 255))
+    shade.rectangle([0, height - bar, width, height], fill=(*rgb, 255))
+    return Image.alpha_composite(image.convert("RGBA"), overlay)
+
+
+def _title_lines(draw, text: str, width: int, height: int) -> tuple[list[str], object, int]:
+    """At most 3 lines, with the font made smaller for long names. Returns (lines, font, size)."""
+    margin = int(width * 0.08)
+    size = int(height * 0.066)
+    font = load_font(size, text)
+    lines = wrap_text(draw, text.upper(), font, width - 2 * margin)
+    while len(lines) > 3 and size > int(height * 0.035):  # shrink long names
+        size = int(size * 0.88)
+        font = load_font(size, text)
+        lines = wrap_text(draw, text.upper(), font, width - 2 * margin)
+    return lines[:3], font, size
+
+
+def _badge(draw, label: str, y: int, size: tuple, rgb: tuple) -> None:
+    """The rounded "PART 3" badge, centred at height y."""
+    width, height = size
+    badge_font = load_font(int(height * 0.040))
+    pad = int(height * 0.014)
+    badge_h = badge_font.size + 2 * pad
+    text_w = draw.textlength(label.upper(), font=badge_font)
+    x0 = (width - text_w) / 2 - pad * 1.6
+    box = (x0, y, x0 + text_w + pad * 3.2, y + badge_h)
+    draw.rounded_rectangle(box, radius=badge_h // 2, fill=(*rgb, 255))
+    draw.text(
+        (width / 2, y + badge_h / 2),
+        label.upper(),
+        font=badge_font,
+        fill="white",
+        anchor="mm",
+        stroke_width=2,
+        stroke_fill=(0, 0, 0),
+    )
+
+
 def draw_cover(
     image: Image.Image, text: str, label: str = "", color: str = "#7C3AED"
 ) -> Image.Image:
@@ -121,53 +172,16 @@ def draw_cover(
     image = image.convert("RGB")
     width, height = image.size
     rgb = _hex_to_rgb(color)
-
-    overlay = Image.new("RGBA", image.size, (0, 0, 0, 0))
-    shade = ImageDraw.Draw(overlay)
-    # soft dark band in the middle so white text is always readable
-    top, bottom = int(height * 0.30), int(height * 0.70)
-    for y in range(top, bottom):
-        middle = (top + bottom) / 2
-        strength = 1 - abs(y - middle) / ((bottom - top) / 2)
-        shade.line([(0, y), (width, y)], fill=(0, 0, 0, int(150 * strength)))
-    # colored bars at the very top and bottom (series color)
-    bar = int(height * 0.025)
-    shade.rectangle([0, 0, width, bar], fill=(*rgb, 255))
-    shade.rectangle([0, height - bar, width, height], fill=(*rgb, 255))
-    image = Image.alpha_composite(image.convert("RGBA"), overlay)
-
+    image = _shade_and_bars(image, rgb)
     draw = ImageDraw.Draw(image)
-    margin = int(width * 0.08)
-    size = int(height * 0.066)
-    font = load_font(size, text)
-    lines = wrap_text(draw, text.upper(), font, width - 2 * margin)
-    while len(lines) > 3 and size > int(height * 0.035):  # shrink long names
-        size = int(size * 0.88)
-        font = load_font(size, text)
-        lines = wrap_text(draw, text.upper(), font, width - 2 * margin)
-    lines = lines[:3]
+    lines, font, size = _title_lines(draw, text, width, height)
     line_h = int(size * 1.15)
 
-    badge_font = load_font(int(height * 0.040))
-    pad = int(height * 0.014)
-    badge_h = badge_font.size + 2 * pad if label else 0
+    badge_h = load_font(int(height * 0.040)).size + 2 * int(height * 0.014) if label else 0
     block_h = badge_h + (int(height * 0.02) if label else 0) + line_h * len(lines)
     y = int(height * 0.50 - block_h / 2)
-
     if label:
-        text_w = draw.textlength(label.upper(), font=badge_font)
-        x0 = (width - text_w) / 2 - pad * 1.6
-        box = (x0, y, x0 + text_w + pad * 3.2, y + badge_h)
-        draw.rounded_rectangle(box, radius=badge_h // 2, fill=(*rgb, 255))
-        draw.text(
-            (width / 2, y + badge_h / 2),
-            label.upper(),
-            font=badge_font,
-            fill="white",
-            anchor="mm",
-            stroke_width=2,
-            stroke_fill=(0, 0, 0),
-        )
+        _badge(draw, label, y, (width, height), rgb)
         y += badge_h + int(height * 0.02)
     for line in lines:
         draw.text(

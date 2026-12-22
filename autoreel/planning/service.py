@@ -108,117 +108,152 @@ def _mark_overlaps(clips: list[PlannedClip]) -> None:
             a.quality_flags.append("reuses_footage")
 
 
+@dataclass
+class PlanOptions:
+    """How to plan. plan_clips also takes these as keywords: plan_clips(id, mode, use_llm=False)."""
+
+    use_llm: bool = True
+    use_scenes: bool = True
+    embedder: object = None
+    llm: object = None
+    on_status: StatusCallback | None = None
+    settings: Settings | None = None
+    split_style: str | None = None
+
+
+def _video_path(video_id: str) -> Path:
+    with session_scope() as session:
+        video = session.get(Video, video_id)
+        if video is None:
+            raise PlanningError(f"No video with ID {video_id}")
+        return Path(video.stored_path)
+
+
+def _sentences(video_id: str, settings: Settings):
+    try:
+        transcript = load_transcript(video_id, settings)
+    except TranscriptionError as exc:
+        raise PlanningError(str(exc)) from exc
+    if not transcript.sentences:
+        raise PlanningError("The transcript has no speech, so there is nothing to plan.")
+    return transcript
+
+
+def _context(video_id, transcript, rules, opts: PlanOptions, status, warnings) -> tuple:
+    """Scenes and topic vectors for this video. Returns (PlanContext, embedder name)."""
+    settings, sentences = opts.settings, transcript.sentences
+    scenes: list[float] = []
+    if opts.use_scenes:
+        try:
+            cache = settings.work_dir / video_id / "scenes.json"
+            scenes = _load_scenes(_video_path(video_id), cache, status)
+        except (MediaError, OSError) as exc:
+            warnings.append(f"Scene detection skipped: {exc}")
+    status("Measuring topic changes...")
+    embedder = opts.embedder or get_embedder(settings)
+    vectors, embedder_name = safe_embed(embedder, [s.text for s in sentences])
+    if embedder_name == "tfidf":
+        warnings.append(
+            "Using basic word matching for topics. For better results run: "
+            f"ollama pull {settings.embedding_model}"
+        )
+    ctx = PlanContext(
+        sentences=sentences,
+        strengths=boundary_strengths(sentences, vectors, scenes),
+        vectors=vectors,
+        rules=rules,
+        duration=transcript.duration,
+    )
+    return ctx, embedder_name
+
+
+def _story_parts(video_id: str, ctx: PlanContext, split_style: str) -> list[PlannedClip]:
+    from autoreel.series.service import part_offset
+
+    parts = plan_sequential(ctx, style=split_style)
+    offset = part_offset(video_id)  # a second video of a series goes on: Part 6, 7...
+    clips = []
+    for number, (first, last) in enumerate(parts, offset + 1):
+        clip = _make_clip(ctx, "sequential", first, last, part_number=number)
+        if split_style == "suspense" and number < offset + len(parts):
+            ending = sentence_suspense(ctx.sentences, last, ctx.median_wps)
+            why = ", ".join(ending.reasons) or "no clear cliffhanger here"
+            clip.explanation.append(f"Ends with suspense {ending.score:.2f}/1 ({why})")
+        clips.append(clip)
+    return clips
+
+
+def _all_clips(video_id, mode, ctx, max_clips, split_style) -> list[PlannedClip]:
+    clips: list[PlannedClip] = []
+    if mode in (ProcessingMode.SEQUENTIAL, ProcessingMode.HYBRID):
+        clips += _story_parts(video_id, ctx, split_style)
+    if mode in (ProcessingMode.HIGHLIGHTS, ProcessingMode.HYBRID):
+        limit = max_clips or default_max_clips(ctx.duration)
+        for rank, cand in enumerate(select_highlights(ctx, limit), 1):
+            clips.append(_make_clip(ctx, "highlight", cand.first, cand.last, rank=rank))
+    if not clips:
+        raise PlanningError("No clips could be planned with these length rules.")
+    _mark_overlaps(clips)
+    return clips
+
+
+def _titles(video_id, clips, sentences, opts: PlanOptions, status, warnings) -> str | None:
+    """Titles and hooks, by the AI model if it is there. Returns the model's name, or None."""
+    settings, llm_model = opts.settings, None
+    use_llm = opts.use_llm
+    if use_llm:
+        client = opts.llm or OllamaClient(settings)
+        if opts.llm is not None or client.has_model(settings.ollama_model):
+            llm_model = getattr(client, "model", "custom")
+            used_any = False
+            for k, clip in enumerate(clips, 1):
+                status(f"Writing titles with AI ({k}/{len(clips)})...")
+                part = sentences[clip.first_sentence : clip.last_sentence + 1]
+                used_any |= enrich_clip(clip, part, client)
+                update_active_job(video_id, progress=k / len(clips))
+            if not used_any:
+                warnings.append("The AI model did not return usable titles; used simple ones.")
+        else:
+            warnings.append(
+                f"Ollama model '{settings.ollama_model}' not available; used simple titles."
+            )
+            use_llm = False
+    if not use_llm:
+        for clip in clips:
+            enrich_clip(clip, sentences[clip.first_sentence : clip.last_sentence + 1], None)
+    for clip in clips:
+        if clip.kind == "sequential":
+            clip.title = f"Part {clip.part_number}: {clip.title}"
+    return llm_model
+
+
 def plan_clips(
     video_id: str,
     mode: ProcessingMode,
     rules: DurationRules | None = None,
     max_clips: int | None = None,
-    use_llm: bool = True,
-    use_scenes: bool = True,
-    embedder=None,
-    llm=None,
-    on_status: StatusCallback | None = None,
-    settings: Settings | None = None,
-    split_style: str | None = None,
+    options: PlanOptions | None = None,
+    **kwargs,
 ) -> PlanResult:
-    settings = settings or get_settings()
-    split_style = split_style or settings.split_style
-    rules = rules or rules_for_video(video_id, settings)
-    status = on_status or (lambda _msg: None)
+    """Plan the clips of one video. Options come as PlanOptions or as keywords."""
+    opts = options or PlanOptions(**kwargs)
+    opts.settings = opts.settings or get_settings()
+    split_style = opts.split_style or opts.settings.split_style
+    rules = rules or rules_for_video(video_id, opts.settings)
+    status = opts.on_status or (lambda _msg: None)
     warnings: list[str] = []
-
-    with session_scope() as session:
-        video = session.get(Video, video_id)
-        if video is None:
-            raise PlanningError(f"No video with ID {video_id}")
-        video_path = Path(video.stored_path)
-
-    try:
-        transcript = load_transcript(video_id, settings)
-    except TranscriptionError as exc:
-        raise PlanningError(str(exc)) from exc
-    sentences = transcript.sentences
-    if not sentences:
-        raise PlanningError("The transcript has no speech, so there is nothing to plan.")
+    _video_path(video_id)  # fails early for an unknown video
+    transcript = _sentences(video_id, opts.settings)
 
     update_active_job(video_id, status=JobStatus.RUNNING, current_stage="planning", progress=0.0)
     try:
-        scenes: list[float] = []
-        if use_scenes:
-            try:
-                cache = settings.work_dir / video_id / "scenes.json"
-                scenes = _load_scenes(video_path, cache, status)
-            except (MediaError, OSError) as exc:
-                warnings.append(f"Scene detection skipped: {exc}")
-
-        status("Measuring topic changes...")
-        embedder = embedder or get_embedder(settings)
-        vectors, embedder_name = safe_embed(embedder, [s.text for s in sentences])
-        if embedder_name == "tfidf":
-            warnings.append(
-                "Using basic word matching for topics. For better results run: "
-                f"ollama pull {settings.embedding_model}"
-            )
-
-        ctx = PlanContext(
-            sentences=sentences,
-            strengths=boundary_strengths(sentences, vectors, scenes),
-            vectors=vectors,
-            rules=rules,
-            duration=transcript.duration,
-        )
-
-        clips: list[PlannedClip] = []
-        if mode in (ProcessingMode.SEQUENTIAL, ProcessingMode.HYBRID):
-            parts = plan_sequential(ctx, style=split_style)
-            from autoreel.series.service import part_offset
-
-            offset = part_offset(video_id)  # a second video of a series goes on: Part 6, 7...
-            for number, (first, last) in enumerate(parts, offset + 1):
-                clip = _make_clip(ctx, "sequential", first, last, part_number=number)
-                if split_style == "suspense" and number < offset + len(parts):
-                    ending = sentence_suspense(sentences, last, ctx.median_wps)
-                    why = ", ".join(ending.reasons) or "no clear cliffhanger here"
-                    clip.explanation.append(f"Ends with suspense {ending.score:.2f}/1 ({why})")
-                clips.append(clip)
-        if mode in (ProcessingMode.HIGHLIGHTS, ProcessingMode.HYBRID):
-            limit = max_clips or default_max_clips(transcript.duration)
-            for rank, cand in enumerate(select_highlights(ctx, limit), 1):
-                clips.append(_make_clip(ctx, "highlight", cand.first, cand.last, rank=rank))
-        if not clips:
-            raise PlanningError("No clips could be planned with these length rules.")
-        _mark_overlaps(clips)
-
-        llm_model = None
-        if use_llm:
-            client = llm or OllamaClient(settings)
-            if llm is not None or client.has_model(settings.ollama_model):
-                llm_model = getattr(client, "model", "custom")
-                used_any = False
-                for k, clip in enumerate(clips, 1):
-                    status(f"Writing titles with AI ({k}/{len(clips)})...")
-                    part = sentences[clip.first_sentence : clip.last_sentence + 1]
-                    used_any |= enrich_clip(clip, part, client)
-                    update_active_job(video_id, progress=k / len(clips))
-                if not used_any:
-                    warnings.append("The AI model did not return usable titles; used simple ones.")
-            else:
-                warnings.append(
-                    f"Ollama model '{settings.ollama_model}' not available; used simple titles."
-                )
-                use_llm = False
-        if not use_llm:
-            for clip in clips:
-                enrich_clip(clip, sentences[clip.first_sentence : clip.last_sentence + 1], None)
-
-        for clip in clips:
-            if clip.kind == "sequential":
-                clip.title = f"Part {clip.part_number}: {clip.title}"
-
-        rules_saved = rules.model_copy()
+        ctx, embedder_name = _context(video_id, transcript, rules, opts, status, warnings)
+        clips = _all_clips(video_id, mode, ctx, max_clips, split_style)
+        llm_model = _titles(video_id, clips, transcript.sentences, opts, status, warnings)
         plan_id = _save_plan(
-            video_id, mode, rules_saved, embedder_name, llm_model, clips, settings, split_style
-        )
+            video_id, mode, rules.model_copy(), embedder_name, llm_model, clips, opts.settings,
+            split_style,
+        )  # fmt: skip
     except Exception as exc:
         update_active_job(video_id, status=JobStatus.FAILED, error_message=str(exc)[:1000])
         raise

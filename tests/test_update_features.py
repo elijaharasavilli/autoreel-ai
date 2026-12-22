@@ -151,7 +151,7 @@ def _published_post(video_id="v", days_ago=1, with_metrics=None, caption="Text")
 
 
 def test_repost_puts_a_deleted_reel_back_in_the_queue(app_env):
-    from autoreel.publish.publisher import repost
+    from autoreel.publish.queue_fix import repost
 
     post_id = _published_post()
     repost(post_id)
@@ -163,9 +163,10 @@ def test_repost_puts_a_deleted_reel_back_in_the_queue(app_env):
 
 def test_publishing_now_callback(app_env, monkeypatch):
     from autoreel.publish import publisher as pub
+    from autoreel.publish.queue_fix import repost
 
     post_id = _published_post()
-    pub.repost(post_id)
+    repost(post_id)
     seen = []
     monkeypatch.setattr(
         pub, "publish_post", lambda *a, **k: pub.PublishResult(post_id, "t", "published")

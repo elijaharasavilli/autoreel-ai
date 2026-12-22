@@ -20,8 +20,21 @@ https://github.com/user-attachments/assets/147ff89b-4e7c-4258-9719-8d13b31c5543
 | Channels | 3 Instagram channels in 3 languages (English, Telugu, Hindi), each with its own posting times |
 | Hands on work per video | Send the file to the Telegram bot (or drop it in a folder) and approve the parts. In full mode, not even that |
 | Running cost | ₹0: local models (faster-whisper, Ollama) and a free cloud server |
-| Code | About 14,000 lines of Python, 259 automated tests, CI on Python 3.11 to 3.13 |
+| Code | About 14,000 lines of Python, 272 automated tests, CI on Python 3.11 to 3.13 |
 | Always posting | A small cloud server takes over while the laptop sleeps |
+
+## Features
+
+- **Story parts that end on a cliffhanger.** It finds the best place to stop each part, so people want the next one.
+- **Highlights mode.** Or it picks only the best stand alone moments.
+- **Subtitles, covers and captions.** Vertical Reels with burned in subtitles, a cover with the series name, and an Instagram caption with hashtags.
+- **English, Telugu and Hindi.** Each channel has its own language and its own posting times.
+- **Posts by itself, in order.** Part 5 waits until Part 4 is live, and Part 4 gets a "Part 5 is out now" comment.
+- **Telegram bot.** Send a video, approve parts, check the queue, retry or restart a channel from your phone.
+- **Cloud server.** A small free server keeps posting while the laptop sleeps.
+- **YouTube too.** Long parts can go to a YouTube channel with their own title and thumbnail.
+- **Analytics and a weekly report.** Views, saves and simple tips on what works.
+- **Dashboard.** A local web page to add videos, edit clips and watch the queue.
 
 ## How it works
 

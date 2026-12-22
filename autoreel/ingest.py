@@ -42,6 +42,28 @@ def _copy_video(source: Path, destination: Path) -> None:
         raise
 
 
+def _video_row(video_id: str, source: Path, stored: Path, info, warnings) -> Video:
+    return Video(
+        id=video_id,
+        original_filename=source.name,
+        source_path=str(source),
+        stored_path=str(stored),
+        format_name=info.format_name,
+        duration_seconds=info.duration_seconds,
+        width=info.width,
+        height=info.height,
+        rotation=info.rotation,
+        fps=info.fps,
+        is_variable_frame_rate=info.is_variable_frame_rate,
+        video_codec=info.video_codec,
+        audio_codec=info.audio_codec,
+        audio_track_count=len(info.audio_tracks),
+        has_audio=info.has_audio,
+        file_size_bytes=info.file_size_bytes,
+        validation_warnings=warnings,
+    )
+
+
 def ingest_video(
     source: str | Path,
     mode: ProcessingMode | None = None,
@@ -61,37 +83,17 @@ def ingest_video(
     warnings = check_video(info)
 
     video_id = new_id()
+    stored = source
     if copy:
         stored = settings.uploads_dir / f"{video_id}{source.suffix.lower()}"
         log.info("Copying %s -> %s", source.name, stored)
         _copy_video(source, stored)
-    else:
-        stored = source
 
+    job_id = None
     try:
         with session_scope() as session:
-            video = Video(
-                id=video_id,
-                original_filename=source.name,
-                source_path=str(source),
-                stored_path=str(stored),
-                format_name=info.format_name,
-                duration_seconds=info.duration_seconds,
-                width=info.width,
-                height=info.height,
-                rotation=info.rotation,
-                fps=info.fps,
-                is_variable_frame_rate=info.is_variable_frame_rate,
-                video_codec=info.video_codec,
-                audio_codec=info.audio_codec,
-                audio_track_count=len(info.audio_tracks),
-                has_audio=info.has_audio,
-                file_size_bytes=info.file_size_bytes,
-                validation_warnings=warnings,
-            )
+            video = _video_row(video_id, source, stored, info, warnings)
             session.add(video)
-
-            job_id = None
             if mode is not None:
                 job = Job(id=new_id(), mode=mode)
                 video.jobs.append(job)

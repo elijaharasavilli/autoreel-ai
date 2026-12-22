@@ -219,3 +219,24 @@ def media_insights(client: "InstagramClient", media_id: str) -> dict[str, int | 
         for item in data.get("data", []):
             results[item.get("name")] = _metric_value(item)
     return results
+
+
+def wait_until_ready(
+    client, container_id: str, sleep, poll_seconds: float, max_wait: float
+) -> None:
+    """Wait until Instagram has processed an uploaded video (used by the laptop and the server)."""
+    waited = 0.0
+    while True:
+        code, detail = client.container_status(container_id)
+        if code in ("FINISHED", "PUBLISHED"):
+            return
+        if code in ("ERROR", "EXPIRED"):
+            error = InstagramError(
+                f"Instagram could not process the video ({code}: {detail})", transient=True
+            )
+            error.processing = True  # often a hiccup on Instagram's side: try once more
+            raise error
+        if waited >= max_wait:
+            raise InstagramError("Instagram is still processing the video.", transient=True)
+        sleep(poll_seconds)
+        waited += poll_seconds

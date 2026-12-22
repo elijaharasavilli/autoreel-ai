@@ -103,6 +103,39 @@ def subtitle_font_for(video_id: str, current: str) -> str:
     return INDIC_FONT if language in ("te", "hi") and current == "Arial" else current
 
 
+@dataclass
+class _Job:
+    """What every clip of one render run shares."""
+
+    source: Path
+    words: list
+    out_dir: Path
+    rs: RenderSettings
+    force: bool
+    on_progress: ProgressCallback | None
+    settings: Settings
+    total: int = 0
+
+
+def _source_file(video_id: str) -> Path:
+    with session_scope() as session:
+        video = session.get(Video, video_id)
+        if video is None:
+            raise RenderError(f"No video with ID {video_id}")
+        source = Path(video.stored_path)
+    if not source.exists():
+        raise RenderError(f"Source video is missing: {source}")
+    return source
+
+
+def _settings_for_video(video_id: str, rs: RenderSettings) -> RenderSettings:
+    from autoreel.media.video_options import video_has_own_subtitles
+
+    if video_has_own_subtitles(video_id):  # the video already has subtitles: don't add ours
+        rs = rs.model_copy(update={"theme": "none"})
+    return rs.model_copy(update={"font": subtitle_font_for(video_id, rs.font)})
+
+
 def render_clips(
     video_id: str,
     rs: RenderSettings,
@@ -113,52 +146,27 @@ def render_clips(
     settings: Settings | None = None,
 ) -> list[RenderResult]:
     settings = settings or get_settings()
-    with session_scope() as session:
-        video = session.get(Video, video_id)
-        if video is None:
-            raise RenderError(f"No video with ID {video_id}")
-        source = Path(video.stored_path)
-    if not source.exists():
-        raise RenderError(f"Source video is missing: {source}")
-
+    source = _source_file(video_id)
     clips = select_clips(video_id, clip_ids, include_all)
     if not clips:
         raise RenderError(
             "No approved clips. Approve some with 'clip-status <clip_id> approved', "
             "or use --all to render every clip in the plan."
         )
-
     words = [w for s in load_transcript(video_id, settings).sentences for w in s.words]
-    from autoreel.media.video_options import video_has_own_subtitles
-
-    if video_has_own_subtitles(video_id):  # the video already has subtitles: don't add ours
-        rs = rs.model_copy(update={"theme": "none"})
-    rs = rs.model_copy(update={"font": subtitle_font_for(video_id, rs.font)})
+    rs = _settings_for_video(video_id, rs)
     out_dir = settings.outputs_dir / video_id
     out_dir.mkdir(parents=True, exist_ok=True)
     update_active_job(video_id, status=JobStatus.RUNNING, current_stage="rendering", progress=0.0)
 
+    job = _Job(source, words, out_dir, rs, force, on_progress, settings, total=len(clips))
     parts_in_plan = _parts_per_plan({c.plan_id for c in clips})
     results: list[RenderResult] = []
     for index, clip in enumerate(clips, 1):
         label = series_label(clip) or part_label(
             clip.part_number, parts_in_plan.get(clip.plan_id, 0), rs
         )
-        results.append(
-            _render_one(
-                clip,
-                index,
-                len(clips),
-                source,
-                words,
-                out_dir,
-                rs,
-                force,
-                on_progress,
-                settings,
-                label,
-            )
-        )
+        results.append(_render_one(clip, index, label, job))
         update_active_job(video_id, progress=index / len(clips))
 
     failed = [r for r in results if r.status == "failed"]
@@ -185,67 +193,48 @@ def _parts_per_plan(plan_ids: set[str]) -> dict[str, int]:
         }
 
 
-def _render_one(
-    clip, index, total, source, words, out_dir, rs, force, on_progress, settings, label
-):
-    duration = round(clip.end - clip.start, 3)
-    fingerprint = rs.fingerprint(clip.start, clip.end, clip.hook, label)
-    output = out_dir / output_name(clip)
+def _already_rendered(clip, fingerprint: str) -> Path | None:
+    with session_scope() as session:
+        previous = (
+            session.query(Render)
+            .filter_by(clip_id=clip.id, settings_hash=fingerprint, status="done")
+            .order_by(Render.created_at.desc())
+            .first()
+        )
+        if previous and Path(previous.output_path).exists():
+            return Path(previous.output_path)
+    return None
 
-    if not force:
-        with session_scope() as session:
-            previous = (
-                session.query(Render)
-                .filter_by(clip_id=clip.id, settings_hash=fingerprint, status="done")
-                .order_by(Render.created_at.desc())
-                .first()
-            )
-            if previous and Path(previous.output_path).exists():
-                return RenderResult(clip.id, clip.title, Path(previous.output_path), "skipped")
 
-    work = settings.work_dir / clip.video_id / "render" / clip.id
-    work.mkdir(parents=True, exist_ok=True)
+def _write_subtitles(clip, duration: float, label, job: _Job, work: Path) -> bool:
+    """Write the subtitle file for this clip. Returns False when there is nothing to show."""
     ass = build_ass(
-        clip_words(words, clip.start, clip.end), duration, rs, hook=clip.hook, label=label
+        clip_words(job.words, clip.start, clip.end), duration, job.rs, hook=clip.hook, label=label
     )
     subtitle_path = work / SUBTITLE_FILE
     if ass:
         subtitle_path.write_text(ass, encoding="utf-8")
     else:
         subtitle_path.unlink(missing_ok=True)
+    return bool(ass)
 
-    partial = output.with_name(output.stem + ".partial.mp4")
-    command = build_command(source, partial, clip.start, duration, rs, with_subtitles=bool(ass))
 
-    def progress(fraction: float) -> None:
-        if on_progress:
-            on_progress(index, total, clip.title, fraction)
-
-    status, checks, error = "done", [], None
+def _cover_and_info(clip, output: Path, rs: RenderSettings):
+    """Make the cover next to a finished video and read the video's facts (None if unreadable)."""
     try:
-        run_render(command, work, duration, progress)
-        checks = validate_output(partial, duration, rs)
-        partial.replace(output)
-        if checks:
-            log.warning("Quality checks for %s: %s", output.name, "; ".join(checks))
-    except (MediaError, OSError) as exc:
-        partial.unlink(missing_ok=True)
-        status, error = "failed", str(exc)
+        from autoreel.render.cover import make_cover
 
-    if status == "done":
-        try:
-            from autoreel.render.cover import make_cover
+        make_cover(clip.id, output=output.with_suffix(".jpg"), rs=rs)
+    except (MediaError, OSError) as exc:  # the video is fine even without a cover
+        log.warning("Cover failed for %s: %s", output.name, exc)
+    try:
+        return probe_video(output)
+    except MediaError:
+        return None
 
-            make_cover(clip.id, output=output.with_suffix(".jpg"), rs=rs)
-        except (MediaError, OSError) as exc:  # the video is fine even without a cover
-            log.warning("Cover failed for %s: %s", output.name, exc)
 
-    info = None
-    if status == "done":
-        try:
-            info = probe_video(output)
-        except MediaError:
-            info = None
+def _save_render(clip, output: Path, fingerprint: str, rs, outcome: tuple, info) -> None:
+    status, checks, error = outcome
     with session_scope() as session:
         session.add(
             Render(
@@ -263,6 +252,41 @@ def _render_one(
                 error=error,
             )
         )
+
+
+def _render_one(clip, index: int, label, job: _Job) -> RenderResult:
+    rs = job.rs
+    duration = round(clip.end - clip.start, 3)
+    fingerprint = rs.fingerprint(clip.start, clip.end, clip.hook, label)
+    output = job.out_dir / output_name(clip)
+    if not job.force and (previous := _already_rendered(clip, fingerprint)):
+        return RenderResult(clip.id, clip.title, previous, "skipped")
+
+    work = job.settings.work_dir / clip.video_id / "render" / clip.id
+    work.mkdir(parents=True, exist_ok=True)
+    has_subtitles = _write_subtitles(clip, duration, label, job, work)
+    partial = output.with_name(output.stem + ".partial.mp4")
+    command = build_command(
+        job.source, partial, clip.start, duration, rs, with_subtitles=has_subtitles
+    )
+
+    def progress(fraction: float) -> None:
+        if job.on_progress:
+            job.on_progress(index, job.total, clip.title, fraction)
+
+    status, checks, error = "done", [], None
+    try:
+        run_render(command, work, duration, progress)
+        checks = validate_output(partial, duration, rs)
+        partial.replace(output)
+        if checks:
+            log.warning("Quality checks for %s: %s", output.name, "; ".join(checks))
+    except (MediaError, OSError) as exc:
+        partial.unlink(missing_ok=True)
+        status, error = "failed", str(exc)
+
+    info = _cover_and_info(clip, output, rs) if status == "done" else None
+    _save_render(clip, output, fingerprint, rs, (status, checks, error), info)
     return RenderResult(
         clip.id, clip.title, output if status == "done" else None, status, checks, error
     )

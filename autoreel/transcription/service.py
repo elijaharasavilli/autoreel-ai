@@ -108,6 +108,88 @@ def transcribe_video(
         return _transcribe_video(video_id, language, force, engine, on_progress, settings)
 
 
+def _video_facts(video_id: str) -> tuple[Path, float]:
+    with session_scope() as session:
+        video = session.get(Video, video_id)
+        if video is None:
+            raise TranscriptionError(f"No video with ID {video_id}")
+        if not video.has_audio:
+            raise TranscriptionError("This video has no audio track, so it cannot be transcribed.")
+        return Path(video.stored_path), video.duration_seconds or 0.0
+
+
+def _from_cache(work: Path, engine_name: str, language: str | None) -> TranscribeResult | None:
+    cached = _load_cached(work / "transcript.json", engine_name, language)
+    if cached is None:
+        return None
+    # Re-run sentence building (cheap) so improvements apply to old transcripts.
+    rebuilt = build_sentences(cached.segments)
+    if [s.text for s in rebuilt] != [s.text for s in cached.sentences]:
+        cached = cached.model_copy(update={"sentences": rebuilt})
+        write_all(cached, work)
+        _save_record(cached, work / "transcript.json")
+    files = {ext: work / f"transcript.{ext}" for ext in ("json", "txt", "srt", "vtt")}
+    return TranscribeResult(cached, files, from_cache=True)
+
+
+def _hear_the_rest(video_id, engine, audio, partial, language, duration, on_progress):
+    """Transcribe from where the last run stopped, saving each piece at once.
+
+    Returns (meta, all segments, where this run started).
+    """
+    meta, segments = _load_partial(partial, engine.name)
+    resume_at = segments[-1].end if segments else 0.0
+    if resume_at:
+        log.info("Resuming transcription at %.1f s", resume_at)
+    if not (resume_at < duration - 0.5 or duration == 0):
+        return meta, segments, resume_at
+    chosen_language = language or (meta or {}).get("language")
+    result = engine.transcribe(audio, start=resume_at, language=chosen_language)
+    if meta is None:
+        meta = {
+            "model": engine.name,
+            "language": result.language,
+            "language_probability": result.language_probability,
+        }
+        partial.write_text(json.dumps(meta) + "\n", encoding="utf-8")
+    last_job_update = time.monotonic()
+    with partial.open("a", encoding="utf-8") as out:
+        for seg in result.segments:
+            out.write(seg.model_dump_json() + "\n")
+            out.flush()  # saved immediately, so a crash loses almost nothing
+            segments.append(seg)
+            fraction = min(seg.end / duration, 1.0) if duration else 0.0
+            if on_progress:
+                on_progress(fraction)
+            if time.monotonic() - last_job_update > JOB_UPDATE_SECONDS:
+                update_active_job(video_id, progress=fraction)
+                last_job_update = time.monotonic()
+    return meta, segments, resume_at
+
+
+def _finish(video_id, engine_name, meta, segments, duration, started, work, partial):
+    """Clean the segments, build sentences and save every transcript file."""
+    kept = filter_segments(segments)
+    transcript = Transcript(
+        video_id=video_id,
+        language=meta["language"],
+        language_probability=round(meta["language_probability"], 3),
+        model=engine_name,
+        duration=duration,
+        created_at=utcnow(),
+        processing_seconds=round(time.monotonic() - started, 1),
+        segments=kept,
+        sentences=build_sentences(kept),
+    )
+    files = write_all(transcript, work)
+    try:
+        partial.unlink(missing_ok=True)
+    except OSError as exc:  # the result is already saved; a leftover file is harmless
+        log.warning("Could not delete %s: %s", partial, exc)
+    _save_record(transcript, files["json"])
+    return transcript, files
+
+
 def _transcribe_video(
     video_id: str,
     language: str | None,
@@ -117,40 +199,19 @@ def _transcribe_video(
     settings: Settings,
 ) -> TranscribeResult:
     engine = engine or FasterWhisperEngine(settings)
-
-    with session_scope() as session:
-        video = session.get(Video, video_id)
-        if video is None:
-            raise TranscriptionError(f"No video with ID {video_id}")
-        if not video.has_audio:
-            raise TranscriptionError("This video has no audio track, so it cannot be transcribed.")
-        stored_path = Path(video.stored_path)
-        duration = video.duration_seconds or 0.0
-
+    stored_path, duration = _video_facts(video_id)
     work = settings.work_dir / video_id
     work.mkdir(parents=True, exist_ok=True)
-    final_json = work / "transcript.json"
     partial = work / "transcript.partial.jsonl"
-
     if force:
         partial.unlink(missing_ok=True)
-    else:
-        cached = _load_cached(final_json, engine.name, language)
-        if cached is not None:
-            # Re-run sentence building (cheap) so improvements apply to old transcripts.
-            rebuilt = build_sentences(cached.segments)
-            if [s.text for s in rebuilt] != [s.text for s in cached.sentences]:
-                cached = cached.model_copy(update={"sentences": rebuilt})
-                write_all(cached, work)
-                _save_record(cached, final_json)
-            files = {ext: work / f"transcript.{ext}" for ext in ("json", "txt", "srt", "vtt")}
-            return TranscribeResult(cached, files, from_cache=True)
+    elif cached := _from_cache(work, engine.name, language):
+        return cached
 
     audio = work / "audio.wav"
     if not audio.exists():
         log.info("Extracting audio for %s", video_id)
         extract_audio(stored_path, audio)
-
     update_active_job(
         video_id,
         status=JobStatus.RUNNING,
@@ -159,56 +220,13 @@ def _transcribe_video(
         error_message=None,
     )
     started = time.monotonic()
-
     try:
-        meta, segments = _load_partial(partial, engine.name)
-        resume_at = segments[-1].end if segments else 0.0
-        if resume_at:
-            log.info("Resuming transcription at %.1f s", resume_at)
-
-        if resume_at < duration - 0.5 or duration == 0:
-            chosen_language = language or (meta or {}).get("language")
-            result = engine.transcribe(audio, start=resume_at, language=chosen_language)
-            if meta is None:
-                meta = {
-                    "model": engine.name,
-                    "language": result.language,
-                    "language_probability": result.language_probability,
-                }
-                partial.write_text(json.dumps(meta) + "\n", encoding="utf-8")
-
-            last_job_update = time.monotonic()
-            with partial.open("a", encoding="utf-8") as out:
-                for seg in result.segments:
-                    out.write(seg.model_dump_json() + "\n")
-                    out.flush()  # saved immediately, so a crash loses almost nothing
-                    segments.append(seg)
-
-                    fraction = min(seg.end / duration, 1.0) if duration else 0.0
-                    if on_progress:
-                        on_progress(fraction)
-                    if time.monotonic() - last_job_update > JOB_UPDATE_SECONDS:
-                        update_active_job(video_id, progress=fraction)
-                        last_job_update = time.monotonic()
-
-        kept = filter_segments(segments)
-        transcript = Transcript(
-            video_id=video_id,
-            language=meta["language"],
-            language_probability=round(meta["language_probability"], 3),
-            model=engine.name,
-            duration=duration,
-            created_at=utcnow(),
-            processing_seconds=round(time.monotonic() - started, 1),
-            segments=kept,
-            sentences=build_sentences(kept),
+        meta, segments, resume_at = _hear_the_rest(
+            video_id, engine, audio, partial, language, duration, on_progress
         )
-        files = write_all(transcript, work)
-        try:
-            partial.unlink(missing_ok=True)
-        except OSError as exc:  # the result is already saved; a leftover file is harmless
-            log.warning("Could not delete %s: %s", partial, exc)
-        _save_record(transcript, files["json"])
+        transcript, files = _finish(
+            video_id, engine.name, meta, segments, duration, started, work, partial
+        )
     except KeyboardInterrupt:
         update_active_job(video_id, status=JobStatus.PENDING, current_stage="transcription_paused")
         raise

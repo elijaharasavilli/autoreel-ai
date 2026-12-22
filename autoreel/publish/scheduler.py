@@ -189,6 +189,82 @@ def ready_clips(video_id: str) -> list[tuple[Clip, Render | None]]:
     )
 
 
+@dataclass
+class _Busy:
+    """Times already used, so new parts go to free times."""
+
+    clip_ids: set  # clips already scheduled or posted
+    taken: list  # times used by this Instagram account
+    own_taken: list  # times used by this series
+    not_before: datetime | None  # the earlier video of the series ends here
+
+
+def _busy_times(video_id: str, settings: Settings) -> tuple[_Busy, int]:
+    """(_Busy, the account's daily maximum)."""
+    from autoreel.publish.account import post_account_keys
+
+    with session_scope() as session:
+        active = session.query(ScheduledPost).filter(ScheduledPost.status.in_(ACTIVE)).all()
+
+        def when(p):
+            return as_utc(p.published_at or p.scheduled_at)
+
+        keys = post_account_keys(settings)
+        key, _times, daily_max, _ = account_limits(video_id, settings)
+        chain = set(series_chain(video_id))
+        # A later video of a series starts after the earlier video's last part.
+        earlier = [
+            as_utc(p.scheduled_at)
+            for p in active
+            if p.video_id in chain and p.video_id != video_id and p.status != PostStatus.PUBLISHED
+        ]
+        busy = _Busy(
+            clip_ids={p.clip_id for p in active},
+            taken=[when(p) for p in active if keys.get(p.video_id, key) == key],
+            own_taken=[when(p) for p in active if p.video_id in chain],
+            not_before=max(earlier, default=None),
+        )
+    return busy, daily_max
+
+
+def _slot_times(video_id, busy: _Busy, daily_max, start_at, settings) -> Iterator[datetime]:
+    times, own_max = series_times(video_id, settings)
+    if start_at is not None:
+        # A time you choose is used exactly (even if it is already past: posts at once).
+        first = start_at.astimezone().replace(second=0, microsecond=0)
+        yield first
+        busy.taken.append(first)
+        busy.own_taken.append(first)
+        yield from free_slots(first, times, daily_max, busy.taken, busy.own_taken, own_max)
+        return
+    start = local_now()
+    if busy.not_before is not None and as_local(busy.not_before) > start:
+        start = as_local(busy.not_before)
+    yield from free_slots(start, times, daily_max, busy.taken, busy.own_taken, own_max)
+
+
+def _skip_reason(clip, busy_clip_ids: set) -> str | None:
+    if clip.id in busy_clip_ids:
+        return "already scheduled or posted"
+    if set(clip.overlaps or []) & busy_clip_ids:
+        return "uses the same footage as a clip already scheduled or posted"
+    return None
+
+
+def _add_post(clip, title: str, slot: datetime, render) -> str:
+    with session_scope() as session:
+        post = ScheduledPost(
+            clip_id=clip.id,
+            video_id=clip.video_id,
+            title=title,
+            scheduled_at=slot.astimezone(UTC),
+            video_path=render.output_path if render else "",
+        )
+        session.add(post)
+        session.flush()
+        return post.id
+
+
 def schedule_clips(
     video_id: str,
     clip_ids: list[str] | None = None,
@@ -201,79 +277,18 @@ def schedule_clips(
         candidates = [cr for cr in candidates if cr[0].id in clip_ids]
     if not candidates:
         raise ScheduleError("No clips ready to post. A clip needs: approved + caption written.")
-
-    with session_scope() as session:
-        active = session.query(ScheduledPost).filter(ScheduledPost.status.in_(ACTIVE)).all()
-        active_clip_ids = {p.clip_id for p in active}
-
-        def when(p):
-            return as_utc(p.published_at or p.scheduled_at)
-
-        from autoreel.publish.account import post_account_keys
-
-        keys = post_account_keys(settings)
-        key, _times, daily_max, _ = account_limits(video_id, settings)
-        same_account = [p for p in active if keys.get(p.video_id, key) == key]
-        taken = [when(p) for p in same_account]
-        chain = set(series_chain(video_id))
-        own_taken = [when(p) for p in active if p.video_id in chain]
-        # A later video of a series starts after the earlier video's last part.
-        earlier = [
-            as_utc(p.scheduled_at)
-            for p in active
-            if p.video_id in chain and p.video_id != video_id and p.status != PostStatus.PUBLISHED
-        ]
-        not_before = max(earlier, default=None)
-
-    times, own_max = series_times(video_id, settings)
-
-    def slot_times() -> Iterator[datetime]:
-        if start_at is not None:
-            # A time you choose is used exactly (even if it is already past: posts at once).
-            first = start_at.astimezone().replace(second=0, microsecond=0)
-            yield first
-            taken.append(first)
-            own_taken.append(first)
-            yield from free_slots(first, times, daily_max, taken, own_taken, own_max)
-        else:
-            start = local_now()
-            if not_before is not None and as_local(not_before) > start:
-                start = as_local(not_before)
-            yield from free_slots(start, times, daily_max, taken, own_taken, own_max)
-
-    slots = slot_times()
+    busy, daily_max = _busy_times(video_id, settings)
+    slots = _slot_times(video_id, busy, daily_max, start_at, settings)
     outcomes: list[ScheduleOutcome] = []
     for clip, render in candidates:
         title = series_label(clip) or clip.title
-        if clip.id in active_clip_ids:
-            outcomes.append(
-                ScheduleOutcome(clip.id, title, None, None, "already scheduled or posted")
-            )
-            continue
-        if set(clip.overlaps or []) & active_clip_ids:
-            outcomes.append(
-                ScheduleOutcome(
-                    clip.id,
-                    title,
-                    None,
-                    None,
-                    "uses the same footage as a clip already scheduled or posted",
-                )
-            )
+        why = _skip_reason(clip, busy.clip_ids)
+        if why:
+            outcomes.append(ScheduleOutcome(clip.id, title, None, None, why))
             continue
         slot = next(slots)
-        with session_scope() as session:
-            post = ScheduledPost(
-                clip_id=clip.id,
-                video_id=clip.video_id,
-                title=title,
-                scheduled_at=slot.astimezone(UTC),
-                video_path=render.output_path if render else "",
-            )
-            session.add(post)
-            session.flush()
-            post_id = post.id
-        active_clip_ids.add(clip.id)
+        post_id = _add_post(clip, title, slot, render)
+        busy.clip_ids.add(clip.id)
         outcomes.append(ScheduleOutcome(clip.id, title, post_id, slot))
     return outcomes
 
@@ -354,6 +369,51 @@ def post_next_now(name: str = "") -> tuple[ScheduledPost | None, str]:
     )
 
 
+def _waiting_parts(only_account: str | None = None, exclude: set | None = None) -> list:
+    """Every waiting part as (series root video, part number, post id).
+
+    Videos of one series share the root, so they stay together and in order.
+    """
+    from autoreel.publish.account import account_key_for_video
+
+    found = []
+    with session_scope() as session:
+        waiting = (
+            session.query(ScheduledPost)
+            .filter(ScheduledPost.status.in_([PostStatus.SCHEDULED, PostStatus.FAILED]))
+            .all()
+        )
+        for post in waiting:
+            if only_account is not None and account_key_for_video(post.video_id) != only_account:
+                continue
+            if exclude and post.id in exclude:
+                continue
+            clip = session.get(Clip, post.clip_id)
+            part = (clip.part_number or 0) if clip else 0
+            found.append((series_chain(post.video_id)[0], part, post.id))
+    return found
+
+
+def _series_order() -> dict:
+    """Video ID -> when its series was made (older stories go first)."""
+    with session_scope() as session:
+        return {s.video_id: as_utc(s.created_at) for s in session.query(Series).all()}
+
+
+def _oldest_first(order: dict):
+    return lambda video_id: order.get(video_id, datetime.max.replace(tzinfo=UTC))
+
+
+def _set_time(session, post_id: str, when: datetime) -> ScheduledPost:
+    """Waiting again at this time, with a fresh count of tries."""
+    post = session.get(ScheduledPost, post_id)
+    post.scheduled_at = when.astimezone(UTC)
+    post.status = PostStatus.SCHEDULED
+    post.attempts = 0
+    post.last_error = None
+    return post
+
+
 def rearrange_waiting(
     start_day: date | None = None,
     settings: Settings | None = None,
@@ -377,27 +437,10 @@ def rearrange_waiting(
     start = datetime.combine(start_day, time(0, 0), tzinfo=tz) - timedelta(minutes=1)
     if start_at is not None:
         start = start_at.astimezone(tz)
-    if only_account is not None:
-        from autoreel.publish.account import account_key_for_video
-
-    with session_scope() as session:
-        waiting = (
-            session.query(ScheduledPost)
-            .filter(ScheduledPost.status.in_([PostStatus.SCHEDULED, PostStatus.FAILED]))
-            .all()
-        )
-        by_video: dict[str, list[tuple[int, str]]] = {}
-        for post in waiting:
-            if only_account is not None and account_key_for_video(post.video_id) != only_account:
-                continue
-            if exclude and post.id in exclude:
-                continue
-            clip = session.get(Clip, post.clip_id)
-            part = (clip.part_number or 0) if clip else 0
-            root = series_chain(post.video_id)[0]  # videos of one series stay together, in order
-            by_video.setdefault(root, []).append((part, post.id))
-        order = {s.video_id: as_utc(s.created_at) for s in session.query(Series).all()}
-    videos = sorted(by_video, key=lambda v: order.get(v, datetime.max.replace(tzinfo=UTC)))
+    by_video: dict[str, list[tuple[int, str]]] = {}
+    for root, part, post_id in _waiting_parts(only_account, exclude):
+        by_video.setdefault(root, []).append((part, post_id))
+    videos = sorted(by_video, key=_oldest_first(_series_order()))
 
     taken: dict[str, list[datetime]] = {}  # per Instagram account
     plan: list[tuple[str, datetime]] = []
@@ -413,16 +456,43 @@ def rearrange_waiting(
             own.append(slot)
             plan.append((post_id, slot))
 
-    results = []
     with session_scope() as session:
-        for post_id, slot in plan:
-            post = session.get(ScheduledPost, post_id)
-            post.scheduled_at = slot.astimezone(UTC)
-            post.status = PostStatus.SCHEDULED
-            post.attempts = 0
-            post.last_error = None
-            results.append((post.title, slot))
+        results = [(_set_time(session, post_id, slot).title, slot) for post_id, slot in plan]
     return sorted(results, key=lambda r: r[1])
+
+
+def _queue_approved(account_key: str, settings: Settings) -> list[str]:
+    """Queue every approved part of this channel's stories. Returns the new titles."""
+    from autoreel.publish.account import account_key_for_video
+
+    order = _series_order()
+    queued: list[str] = []
+    for video_id in sorted(order, key=lambda v: order[v]):
+        if account_key_for_video(video_id) != account_key:
+            continue
+        try:
+            outcomes = schedule_clips(video_id, settings=settings)
+        except ScheduleError:
+            continue  # nothing approved and waiting to be queued
+        queued += [o.title for o in outcomes if o.post_id]
+    return queued
+
+
+def _next_parts_today(account_key, first_today: time, gap_minutes, now_local) -> set[str]:
+    """Move the next part of each story to today, gap_minutes apart. Returns their post IDs."""
+    firsts: dict[str, tuple[int, str]] = {}
+    for root, part, post_id in _waiting_parts(account_key):
+        if root not in firsts or part < firsts[root][0]:
+            firsts[root] = (part, post_id)
+    tz = now_local.tzinfo
+    first = datetime.combine(now_local.date(), first_today, tzinfo=tz)
+    if first < now_local + timedelta(minutes=5):
+        first = (now_local + timedelta(minutes=10)).replace(second=0, microsecond=0)
+    roots = sorted(firsts, key=_oldest_first(_series_order()))
+    with session_scope() as session:
+        for i, root in enumerate(roots):
+            _set_time(session, firsts[root][1], first + timedelta(minutes=gap_minutes * i))
+    return {post_id for _, post_id in firsts.values()}
 
 
 def daily_plan(
@@ -438,55 +508,13 @@ def daily_plan(
     The daily limit per story comes from the channel's settings (account-limits).
     Returns (titles newly queued, [(title, time)]).
     """
-    from autoreel.publish.account import account_key_for_video
-
     settings = settings or get_settings()
     tz = local_now().tzinfo
     now_local = (now or datetime.now(UTC)).astimezone(tz)
-
-    with session_scope() as session:
-        stories = sorted(session.query(Series).all(), key=lambda s: as_utc(s.created_at))
-        story_videos = [s.video_id for s in stories]
-        order = {s.video_id: as_utc(s.created_at) for s in stories}
-    queued: list[str] = []
-    for video_id in story_videos:
-        if account_key_for_video(video_id) != account_key:
-            continue
-        try:
-            outcomes = schedule_clips(video_id, settings=settings)
-        except ScheduleError:
-            continue  # nothing approved and waiting to be queued
-        queued += [o.title for o in outcomes if o.post_id]
-
-    firsts: dict[str, tuple[int, str]] = {}
+    queued = _queue_approved(account_key, settings)
+    exclude: set[str] = set()
     if first_today is not None:
-        with session_scope() as session:
-            waiting = (
-                session.query(ScheduledPost)
-                .filter(ScheduledPost.status.in_([PostStatus.SCHEDULED, PostStatus.FAILED]))
-                .all()
-            )
-            for post in waiting:
-                if account_key_for_video(post.video_id) != account_key:
-                    continue
-                clip = session.get(Clip, post.clip_id)
-                part = (clip.part_number or 0) if clip else 0
-                root = series_chain(post.video_id)[0]
-                if root not in firsts or part < firsts[root][0]:
-                    firsts[root] = (part, post.id)
-        first = datetime.combine(now_local.date(), first_today, tzinfo=tz)
-        if first < now_local + timedelta(minutes=5):
-            first = (now_local + timedelta(minutes=10)).replace(second=0, microsecond=0)
-        roots = sorted(firsts, key=lambda v: order.get(v, datetime.max.replace(tzinfo=UTC)))
-        with session_scope() as session:
-            for i, root in enumerate(roots):
-                post = session.get(ScheduledPost, firsts[root][1])
-                post.scheduled_at = (first + timedelta(minutes=gap_minutes * i)).astimezone(UTC)
-                post.status = PostStatus.SCHEDULED
-                post.attempts = 0
-                post.last_error = None
-
-    exclude = {post_id for _, post_id in firsts.values()}
+        exclude = _next_parts_today(account_key, first_today, gap_minutes, now_local)
     if exclude:
         rest = rearrange_waiting(
             start_day=now_local.date() + timedelta(days=1),

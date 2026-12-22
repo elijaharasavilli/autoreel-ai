@@ -22,7 +22,7 @@ from autoreel.models import (
     SeriesComment,
     StoryPost,
 )
-from autoreel.publish.instagram import InstagramError
+from autoreel.publish.instagram import InstagramError, wait_until_ready
 from autoreel.publish.tunnel import TunnelError, public_urls_for
 from autoreel.render.cover import make_cover
 from autoreel.series.service import get_series
@@ -109,23 +109,6 @@ def clip_render_outdated(clip_id: str, path: Path) -> bool:
     return video_has_own_subtitles(video_id, detect_if_unknown=False) and settings.get(
         "theme"
     ) not in (None, "none")
-
-
-def repost(post_id: str) -> None:
-    """Put a published post back in the queue (e.g. you deleted it on Instagram)."""
-    with session_scope() as session:
-        post = session.get(ScheduledPost, post_id)
-        if post is None:
-            raise InstagramError(f"No post {post_id}")
-        post.status = PostStatus.SCHEDULED
-        post.scheduled_at = datetime.now(UTC)
-        post.media_id = None
-        post.permalink = None
-        post.published_at = None
-        post.container_id = None
-        post.attempts = 0
-        post.last_error = None
-        post.video_path = ""  # render again with the current settings
 
 
 def previous_part_post(clip_id: str) -> tuple[ScheduledPost | None, Clip | None]:
@@ -241,37 +224,20 @@ def _update(post_id: str, **fields) -> None:
             setattr(post, name, value)
 
 
-def _wait_until_ready(client, container_id: str, sleep, poll_seconds, max_wait) -> None:
-    waited = 0.0
-    while True:
-        code, detail = client.container_status(container_id)
-        if code in ("FINISHED", "PUBLISHED"):
-            return
-        if code in ("ERROR", "EXPIRED"):
-            error = InstagramError(
-                f"Instagram could not process the video ({code}: {detail})", transient=True
-            )
-            error.processing = True  # often a hiccup on Instagram's side: try once more
-            raise error
-        if waited >= max_wait:
-            raise InstagramError("Instagram is still processing the video.", transient=True)
-        sleep(poll_seconds)
-        waited += poll_seconds
+_wait_until_ready = wait_until_ready  # older name
 
 
-def publish_post(
-    post_id: str,
-    client,
-    ig_id: str,
-    url_provider: Callable = public_urls_for,
-    settings: Settings | None = None,
-    sleep=time.sleep,
-    poll_seconds: float = POLL_SECONDS,
-    max_wait: float = MAX_WAIT_SECONDS,
-) -> PublishResult:
-    settings = settings or get_settings()
+@dataclass
+class _Claimed:
+    clip_id: str
+    path: Path
+    attempts: int  # tries before this one
+
+
+def _claim(post_id: str) -> tuple[str, _Claimed | PublishResult]:
+    """Take the post in one step. Returns (title, what to post) or (title, why it is skipped)."""
     with session_scope() as session:
-        # Claim the post in one step: if another worker already took it, do nothing.
+        # If another worker already took it, the update changes nothing: do nothing then.
         claimed = (
             session.query(ScheduledPost)
             .filter_by(id=post_id, status=PostStatus.SCHEDULED)
@@ -286,113 +252,192 @@ def publish_post(
         post = session.get(ScheduledPost, post_id)
         title = post.title if post else ""
         if not claimed:
-            return PublishResult(post_id, title, "skipped", "already being handled")
+            return title, PublishResult(post_id, title, "skipped", "already being handled")
         _record_claim(session, post_id)
         from autoreel.relay.handover import is_on_server
 
         if is_on_server(session, post_id):  # the cloud server posts this one
             session.rollback()
-            return PublishResult(post_id, title, "skipped", "the cloud server posts this one")
-        session.refresh(post)
-        clip_id, path, attempts = post.clip_id, Path(post.video_path), post.attempts - 1
-
-    try:
-        if not post_video_ready(path) or clip_render_outdated(clip_id, path):
-            from autoreel.render.service import render_clip_now
-
-            path = render_clip_now(clip_id, settings)  # (re)render with the current settings
-            _update(post_id, video_path=str(path))
-        meta = get_post(clip_id)
-        if meta is None or not meta.caption.strip():
-            raise InstagramError("This clip has no caption text. Write one before posting.")
-        caption = final_caption(meta)
-        used, total = client.publishing_limit(ig_id)
-        if used >= total:
-            raise InstagramError(f"Daily Instagram limit reached ({used}/{total}).", transient=True)
-
-        cover = None
-        try:
-            cover = make_cover(clip_id, settings=settings)  # fresh cover with current text
-        except (MediaError, OSError) as exc:
-            log.warning("No cover for %s: %s", title, exc)
-        story_file, story_note = None, None
-        if settings.publish_also_story:
-            try:
-                story_file = prepare_story_video(path)
-            except (MediaError, OSError) as exc:
-                story_note = f"not posted ({exc})"
-        files = [path] + ([cover] if cover else []) + ([story_file] if story_file else [])
-        provider_kwargs = (
-            {"cloudflared": settings.cloudflared_path} if url_provider is public_urls_for else {}
-        )
-        story_container = None
-        with url_provider(files, **provider_kwargs) as urls:
-            container_id = client.create_reel(
-                ig_id,
-                urls[0],
-                caption,
-                settings.publish_share_to_feed,
-                cover_url=urls[1] if cover else None,
-                thumb_offset_ms=1500,  # never the black first frame
+            return title, PublishResult(
+                post_id, title, "skipped", "the cloud server posts this one"
             )
-            _update(post_id, container_id=container_id, caption=caption)
-            _wait_until_ready(client, container_id, sleep, poll_seconds, max_wait)
-            if story_file:
-                try:  # a Story problem must never stop the Reel
-                    story_container = client.create_story(ig_id, urls[-1])
-                    _wait_until_ready(client, story_container, sleep, poll_seconds, max_wait)
-                except InstagramError as exc:
-                    story_container, story_note = None, f"not posted ({exc})"
+        session.refresh(post)
+        return title, _Claimed(post.clip_id, Path(post.video_path), post.attempts - 1)
+
+
+def _fresh_video(post_id: str, job: _Claimed, settings: Settings) -> Path:
+    """The rendered file, made again first if it is missing or out of date."""
+    path = job.path
+    if not post_video_ready(path) or clip_render_outdated(job.clip_id, path):
+        from autoreel.render.service import render_clip_now
+
+        path = render_clip_now(job.clip_id, settings)  # (re)render with the current settings
+        _update(post_id, video_path=str(path))
+    return path
+
+
+def _caption_meta(clip_id: str, what: str = "clip"):
+    meta = get_post(clip_id)
+    if meta is None or not meta.caption.strip():
+        raise InstagramError(f"This {what} has no caption text. Write one before posting.")
+    return meta
+
+
+def _mark_published(post_id: str, media_id: str, permalink: str | None, **fields) -> None:
+    _update(
+        post_id,
+        status=PostStatus.PUBLISHED,
+        media_id=media_id,
+        permalink=permalink,
+        published_at=datetime.now(UTC),
+        last_error=None,
+        **fields,
+    )
+
+
+def _after_error(
+    post_id: str, title: str, exc: Exception, attempts: int, real_errors: tuple
+) -> PublishResult:
+    """Decide: try again later, or give up.
+
+    Errors of the types in real_errors are real problems (unless marked transient);
+    anything else, like a lost connection, is worth another try.
+    """
+    transient = getattr(exc, "transient", False) or not isinstance(exc, real_errors)
+    processing = getattr(exc, "processing", False)
+    if processing and attempts > 0:
+        transient = False  # Instagram refused the same video twice: needs a look
+    message = str(exc)[:1000]
+    limit = TUNNEL_ATTEMPTS if isinstance(exc, TunnelError) else MAX_ATTEMPTS
+    if not (transient and attempts + 1 < limit):
+        _update(post_id, status=PostStatus.FAILED, last_error=message)
+        return PublishResult(post_id, title, "failed", message)
+    fields = {}
+    if processing:  # make the video file again before the next try
+        fields["video_path"] = ""
+        message = f"{message} Trying once more with a freshly made video."
+    _update(
+        post_id,
+        status=PostStatus.SCHEDULED,
+        scheduled_at=datetime.now(UTC) + RETRY_DELAY * (attempts + 1),
+        last_error=message,
+        **fields,
+    )
+    return PublishResult(post_id, title, "retry", message)
+
+
+# ---------------------------------------------------------------------- Instagram
+@dataclass
+class _Upload:
+    """What goes up to Instagram for one post, and how to wait for it."""
+
+    path: Path
+    caption: str
+    cover: Path | None = None
+    story_file: Path | None = None
+    story_note: str | None = None
+
+
+def _prepare_upload(post_id: str, job: _Claimed, title: str, client, ig_id: str, settings):
+    path = _fresh_video(post_id, job, settings)
+    caption = final_caption(_caption_meta(job.clip_id))
+    used, total = client.publishing_limit(ig_id)
+    if used >= total:
+        raise InstagramError(f"Daily Instagram limit reached ({used}/{total}).", transient=True)
+    upload = _Upload(path, caption)
+    try:
+        upload.cover = make_cover(job.clip_id, settings=settings)  # fresh cover, current text
+    except (MediaError, OSError) as exc:
+        log.warning("No cover for %s: %s", title, exc)
+    if settings.publish_also_story:
+        try:
+            upload.story_file = prepare_story_video(path)
+        except (MediaError, OSError) as exc:
+            upload.story_note = f"not posted ({exc})"
+    return upload
+
+
+def _send_to_instagram(post_id, client, ig_id, upload: _Upload, url_provider, settings, wait):
+    """Upload the Reel (and Story) through public links.
+
+    Returns (Reel container, Story container).
+    """
+    files = [upload.path] + [f for f in (upload.cover, upload.story_file) if f]
+    provider_kwargs = (
+        {"cloudflared": settings.cloudflared_path} if url_provider is public_urls_for else {}
+    )
+    story_container = None
+    with url_provider(files, **provider_kwargs) as urls:
+        container_id = client.create_reel(
+            ig_id,
+            urls[0],
+            upload.caption,
+            settings.publish_share_to_feed,
+            cover_url=urls[1] if upload.cover else None,
+            thumb_offset_ms=1500,  # never the black first frame
+        )
+        _update(post_id, container_id=container_id, caption=upload.caption)
+        wait(container_id)
+        if upload.story_file:
+            try:  # a Story problem must never stop the Reel
+                story_container = client.create_story(ig_id, urls[-1])
+                wait(story_container)
+            except InstagramError as exc:
+                story_container, upload.story_note = None, f"not posted ({exc})"
+    return container_id, story_container
+
+
+def _publish_story(post_id: str, client, ig_id: str, story_container, note: str | None):
+    if story_container:
+        try:
+            story_media = client.publish(ig_id, story_container)
+            _save_story(post_id, "published", media_id=story_media)
+            note = "posted"
+        except InstagramError as exc:
+            note = f"not posted ({exc})"
+    if note and note != "posted":
+        _save_story(post_id, "failed", error=note[:1000])
+    return note
+
+
+def publish_post(
+    post_id: str,
+    client,
+    ig_id: str,
+    url_provider: Callable = public_urls_for,
+    settings: Settings | None = None,
+    sleep=time.sleep,
+    poll_seconds: float = POLL_SECONDS,
+    max_wait: float = MAX_WAIT_SECONDS,
+) -> PublishResult:
+    settings = settings or get_settings()
+    title, job = _claim(post_id)
+    if isinstance(job, PublishResult):
+        return job
+    try:
+        upload = _prepare_upload(post_id, job, title, client, ig_id, settings)
+
+        def wait(container_id):
+            wait_until_ready(client, container_id, sleep, poll_seconds, max_wait)
+
+        container_id, story_container = _send_to_instagram(
+            post_id, client, ig_id, upload, url_provider, settings, wait
+        )
         media_id = client.publish(ig_id, container_id)
         try:
             permalink = client.media_info(media_id).get("permalink")
         except InstagramError:
             permalink = None
-        _update(
-            post_id,
-            status=PostStatus.PUBLISHED,
-            media_id=media_id,
-            permalink=permalink,
-            published_at=datetime.now(UTC),
-            last_error=None,
-        )
-        if story_container:
-            try:
-                story_media = client.publish(ig_id, story_container)
-                _save_story(post_id, "published", media_id=story_media)
-                story_note = "posted"
-            except InstagramError as exc:
-                story_note = f"not posted ({exc})"
-        if story_note and story_note != "posted":
-            _save_story(post_id, "failed", error=story_note[:1000])
+        _mark_published(post_id, media_id, permalink)
+        story_note = _publish_story(post_id, client, ig_id, story_container, upload.story_note)
         comment_note = None
         if settings.publish_next_part_comment:
-            comment_note = _comment_on_previous_part(client, post_id, clip_id)
+            comment_note = _comment_on_previous_part(client, post_id, job.clip_id)
         return PublishResult(
             post_id, title, "published", "Posted!", permalink, story_note, comment_note
         )
     except Exception as exc:  # decide: try again later, or give up
-        transient = getattr(exc, "transient", False) or not isinstance(exc, InstagramError)
-        processing = getattr(exc, "processing", False)
-        if processing and attempts > 0:
-            transient = False  # Instagram refused the same video twice: needs a look
-        message = str(exc)[:1000]
-        limit = TUNNEL_ATTEMPTS if isinstance(exc, TunnelError) else MAX_ATTEMPTS
-        if transient and attempts + 1 < limit:
-            fields = {}
-            if processing:  # make the video file again before the next try
-                fields["video_path"] = ""
-                message = f"{message} Trying once more with a freshly made video."
-            _update(
-                post_id,
-                status=PostStatus.SCHEDULED,
-                scheduled_at=datetime.now(UTC) + RETRY_DELAY * (attempts + 1),
-                last_error=message,
-                **fields,
-            )
-            return PublishResult(post_id, title, "retry", message)
-        _update(post_id, status=PostStatus.FAILED, last_error=message)
-        return PublishResult(post_id, title, "failed", message)
+        return _after_error(post_id, title, exc, job.attempts, (InstagramError,))
 
 
 def due_posts(now: datetime | None = None, account_key: str | None = None) -> list[str]:
@@ -545,209 +590,3 @@ def dry_run_report(now: datetime | None = None) -> list[PublishResult]:
             PublishResult(post.id, post.title, status, "; ".join(problems) or "would be posted now")
         )
     return results
-
-
-# ---------------------------------------------------------------------- YouTube
-def youtube_text(post_id: str, settings: Settings | None = None) -> tuple[str, str, list[str]]:
-    """(title, description, tags) for a YouTube upload, from the same caption text.
-
-    The description links the previous part when it is already on YouTube.
-    """
-    from autoreel.publish.youtube import tags_from, video_description, video_title
-
-    with session_scope() as session:
-        post = session.get(ScheduledPost, post_id)
-        clip_id, title, video_id = post.clip_id, post.title, post.video_id
-    meta = get_post(clip_id)
-    caption = final_caption(meta) if meta else ""
-    series = get_series(video_id)
-    previous, _clip = previous_part_post(clip_id)
-    lines = [caption]
-    if previous is not None and previous.permalink:
-        lines.append(f"Previous part: {previous.permalink}")
-    extra_tags = [series.name] if series else []
-    return (
-        video_title(title),
-        video_description("\n\n".join(x for x in lines if x)),
-        tags_from(caption, extra_tags),
-    )
-
-
-def publish_youtube_post(
-    post_id: str,
-    client,
-    account,
-    settings: Settings | None = None,
-    sleep=time.sleep,
-) -> PublishResult:
-    """Upload one post to a YouTube channel (no tunnel, Story or comment needed)."""
-    from autoreel.publish.youtube import YouTubeError, video_url
-
-    settings = settings or get_settings()
-    with session_scope() as session:
-        claimed = (
-            session.query(ScheduledPost)
-            .filter_by(id=post_id, status=PostStatus.SCHEDULED)
-            .update(
-                {
-                    ScheduledPost.status: PostStatus.PUBLISHING,
-                    ScheduledPost.attempts: ScheduledPost.attempts + 1,
-                },
-                synchronize_session=False,
-            )
-        )
-        post = session.get(ScheduledPost, post_id)
-        title = post.title if post else ""
-        if not claimed:
-            return PublishResult(post_id, title, "skipped", "already being handled")
-        _record_claim(session, post_id)
-        from autoreel.relay.handover import is_on_server
-
-        if is_on_server(session, post_id):
-            session.rollback()
-            return PublishResult(post_id, title, "skipped", "the cloud server posts this one")
-        session.refresh(post)
-        clip_id, path, attempts = post.clip_id, Path(post.video_path), post.attempts - 1
-
-    try:
-        if not post_video_ready(path) or clip_render_outdated(clip_id, path):
-            from autoreel.render.service import render_clip_now
-
-            path = render_clip_now(clip_id, settings)
-            _update(post_id, video_path=str(path))
-        meta = get_post(clip_id)
-        if meta is None or not meta.caption.strip():
-            raise InstagramError("This part has no caption text. Write one before posting.")
-        yt_title, description, tags = youtube_text(post_id, settings)
-        video_id = client.upload(
-            path,
-            yt_title,
-            description,
-            tags,
-            privacy=account.youtube_privacy(settings),
-            category_id=settings.youtube_category_id,
-            language=account.language,
-            sleep=sleep,
-        )
-        permalink = video_url(video_id)
-        _update(
-            post_id,
-            status=PostStatus.PUBLISHED,
-            media_id=video_id,
-            permalink=permalink,
-            published_at=datetime.now(UTC),
-            caption=description,
-            last_error=None,
-        )
-        note = None
-        try:
-            cover = make_cover(clip_id, settings=settings)
-            note = (
-                "thumbnail set"
-                if client.set_thumbnail(video_id, cover)
-                else "thumbnail not set (verify the channel by phone to allow custom thumbnails)"
-            )
-        except (MediaError, OSError, YouTubeError) as exc:
-            note = f"thumbnail not set ({exc})"
-        privacy = account.youtube_privacy(settings)
-        if privacy != "public":
-            note = f"{note}; uploaded as {privacy}" if note else f"uploaded as {privacy}"
-        return PublishResult(post_id, title, "published", "Posted!", permalink, note, None)
-    except Exception as exc:
-        transient = getattr(exc, "transient", False) or not isinstance(
-            exc, (InstagramError, YouTubeError)
-        )
-        message = str(exc)[:1000]
-        limit = TUNNEL_ATTEMPTS if isinstance(exc, TunnelError) else MAX_ATTEMPTS
-        if transient and attempts + 1 < limit:
-            _update(
-                post_id,
-                status=PostStatus.SCHEDULED,
-                scheduled_at=datetime.now(UTC) + RETRY_DELAY * (attempts + 1),
-                last_error=message,
-            )
-            return PublishResult(post_id, title, "retry", message)
-        _update(post_id, status=PostStatus.FAILED, last_error=message)
-        return PublishResult(post_id, title, "failed", message)
-
-
-def run_due_youtube(
-    client,
-    account,
-    on_start: Callable[[str], None] | None = None,
-    settings: Settings | None = None,
-    **kwargs,
-) -> list[PublishResult]:
-    """Upload every due post of one YouTube channel, one at a time, parts in order."""
-    recover_stale()
-    results = []
-    for pid in due_posts(account_key=account.key):
-        reason = waiting_for_part(pid)
-        if reason:
-            _update(pid, last_error=reason)
-            continue
-        if on_start:
-            with session_scope() as session:
-                on_start(session.get(ScheduledPost, pid).title)
-        results.append(publish_youtube_post(pid, client, account, settings, **kwargs))
-    return results
-
-
-def retry_failed(now: datetime | None = None) -> list[str]:
-    """Put every failed post back in the queue, due now, with a fresh count of tries.
-
-    Parts still go out in order, so a series that was stuck behind a failed part moves again.
-    """
-    now = now or datetime.now(UTC)
-    titles = []
-    with session_scope() as session:
-        for post in session.query(ScheduledPost).filter_by(status=PostStatus.FAILED).all():
-            post.status = PostStatus.SCHEDULED
-            post.scheduled_at = now
-            post.attempts = 0
-            post.last_error = "Trying again after it failed earlier."
-            titles.append(post.title)
-    return sorted(titles)
-
-
-def restart_channel(account_key: str, now: datetime | None = None):
-    """Post a whole channel again from Part 1 (you deleted its Reels on Instagram).
-
-    Every part of every video on this channel goes back in the queue, in story order,
-    at the channel's usual times from now on. Other channels are not touched.
-    Returns (new times [(title, when)], titles whose original video file is gone).
-    """
-    from autoreel.models import Video
-    from autoreel.publish.account import account_key_for_video
-    from autoreel.publish.scheduler import rearrange_waiting
-
-    now = now or datetime.now(UTC)
-    missing: list[str] = []
-    with session_scope() as session:
-        posts = (
-            session.query(ScheduledPost)
-            .filter(
-                ScheduledPost.status.in_(
-                    [PostStatus.PUBLISHED, PostStatus.SCHEDULED, PostStatus.FAILED]
-                )
-            )
-            .all()
-        )
-        for post in posts:
-            if account_key_for_video(post.video_id) != account_key:
-                continue
-            video = session.get(Video, post.video_id)
-            if post.status == PostStatus.PUBLISHED:
-                if video is None or not Path(video.stored_path).exists():
-                    missing.append(post.title)  # cannot be made again: leave it as posted
-                    continue
-                post.media_id = None
-                post.permalink = None
-                post.published_at = None
-                post.container_id = None
-                post.video_path = ""  # render again with the current settings
-            post.status = PostStatus.SCHEDULED
-            post.attempts = 0
-            post.last_error = "Channel restarted from Part 1."
-    times = rearrange_waiting(start_at=now, only_account=account_key)
-    return times, sorted(missing)

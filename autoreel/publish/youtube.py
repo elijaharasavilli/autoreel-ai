@@ -146,6 +146,68 @@ def _pkce_pair() -> tuple[str, str]:
     return verifier, challenge.decode().rstrip("=")
 
 
+def _answer_server(state: str, answer: dict) -> HTTPServer:
+    """A tiny local web server that catches Google's answer after you press Allow."""
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):  # noqa: N802 (name required by http.server)
+            query = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+            if "code" not in query and "error" not in query:
+                self.send_response(404)
+                self.end_headers()
+                return
+            answer.update({k: v[0] for k, v in query.items()})
+            ok = "code" in query and query.get("state", [""])[0] == state
+            page = (
+                "AutoReel is connected to YouTube. You can close this tab."
+                if ok
+                else "YouTube sign-in did not finish. You can close this tab and try again."
+            )
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(f"<h2>{page}</h2>".encode())
+
+        def log_message(self, *args):  # keep the terminal quiet
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    server.timeout = 1
+    return server
+
+
+def _sign_in_url(client_id: str, redirect: str, state: str, challenge: str) -> str:
+    query = {
+        "client_id": client_id,
+        "redirect_uri": redirect,
+        "response_type": "code",
+        "scope": " ".join(SCOPES),
+        "access_type": "offline",  # we need a refresh token
+        "prompt": "consent select_account",  # always ask, so a refresh token is given
+        "state": state,
+        "code_challenge": challenge,
+        "code_challenge_method": "S256",
+    }
+    return AUTH_URL + "?" + urllib.parse.urlencode(query)
+
+
+def _wait_for_answer(server: HTTPServer, answer: dict, state: str, timeout: float) -> str:
+    """Wait until you press Allow. Returns the one-time code."""
+    deadline = time.monotonic() + timeout
+    try:
+        while not answer and time.monotonic() < deadline:
+            server.handle_request()
+    finally:
+        server.server_close()
+    if not answer:
+        raise YouTubeError("Waited 5 minutes for the YouTube sign-in. Please run it again.")
+    if answer.get("error"):
+        raise YouTubeError(f"YouTube sign-in was not allowed ({answer['error']}).")
+    if answer.get("state") != state:
+        raise YouTubeError("YouTube sign-in answer did not match. Please run it again.")
+    return answer["code"]
+
+
 def authorize_in_browser(
     client_id: str,
     client_secret: str,
@@ -165,68 +227,17 @@ def authorize_in_browser(
     verifier, challenge = _pkce_pair()
     state = secrets.token_urlsafe(24)
     answer: dict = {}
-
-    class Handler(BaseHTTPRequestHandler):
-        def do_GET(self):  # noqa: N802 (name required by http.server)
-            query = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
-            if "code" in query or "error" in query:
-                answer.update({k: v[0] for k, v in query.items()})
-                ok = "code" in query and query.get("state", [""])[0] == state
-                page = (
-                    "AutoReel is connected to YouTube. You can close this tab."
-                    if ok
-                    else "YouTube sign-in did not finish. You can close this tab and try again."
-                )
-                self.send_response(200)
-                self.send_header("Content-Type", "text/html; charset=utf-8")
-                self.end_headers()
-                self.wfile.write(f"<h2>{page}</h2>".encode())
-            else:
-                self.send_response(404)
-                self.end_headers()
-
-        def log_message(self, *args):  # keep the terminal quiet
-            pass
-
-    server = HTTPServer(("127.0.0.1", 0), Handler)
-    server.timeout = 1
+    server = _answer_server(state, answer)
     redirect = f"http://127.0.0.1:{server.server_address[1]}"
-    url = (
-        AUTH_URL
-        + "?"
-        + urllib.parse.urlencode(
-            {
-                "client_id": client_id,
-                "redirect_uri": redirect,
-                "response_type": "code",
-                "scope": " ".join(SCOPES),
-                "access_type": "offline",  # we need a refresh token
-                "prompt": "consent select_account",  # always ask, so a refresh token is given
-                "state": state,
-                "code_challenge": challenge,
-                "code_challenge_method": "S256",
-            }
-        )
-    )
+    url = _sign_in_url(client_id, redirect, state, challenge)
     printer("A browser window will open. Choose the channel's Google account and press Allow.")
     printer(f"If it does not open, copy this link into your browser:\n{url}\n")
     open_browser(url)
-    deadline = time.monotonic() + timeout
-    try:
-        while not answer and time.monotonic() < deadline:
-            server.handle_request()
-    finally:
-        server.server_close()
-    if not answer:
-        raise YouTubeError("Waited 5 minutes for the YouTube sign-in. Please run it again.")
-    if answer.get("error"):
-        raise YouTubeError(f"YouTube sign-in was not allowed ({answer['error']}).")
-    if answer.get("state") != state:
-        raise YouTubeError("YouTube sign-in answer did not match. Please run it again.")
+    code = _wait_for_answer(server, answer, state, timeout)
     tokens = _post_form(
         TOKEN_URL,
         {
-            "code": answer["code"],
+            "code": code,
             "client_id": client_id,
             "client_secret": client_secret,
             "redirect_uri": redirect,
@@ -243,6 +254,41 @@ def authorize_in_browser(
 
 
 # ------------------------------------------------------------------ the client
+def _range_end(headers: dict) -> int:
+    """Bytes YouTube has kept so far, from its Range header ("bytes=0-3" means 4)."""
+    ranges = {k.lower(): v for k, v in headers.items()}.get("range", "")
+    return int(ranges.split("-")[-1]) + 1 if ranges else 0
+
+
+def upload_metadata(
+    title: str,
+    description: str = "",
+    tags: list[str] | None = None,
+    privacy: str = "private",
+    category_id: str = "24",
+    language: str = "",
+    made_for_kids: bool = False,
+) -> dict:
+    """Title, description, tags, language and privacy, as YouTube wants them."""
+    snippet = {
+        "title": video_title(title),
+        "description": video_description(description),
+        "tags": tags or [],
+        "categoryId": str(category_id or "24"),
+    }
+    if language:
+        snippet["defaultLanguage"] = language
+        snippet["defaultAudioLanguage"] = language
+    return {
+        "snippet": snippet,
+        "status": {
+            "privacyStatus": privacy if privacy in PRIVACY else "private",
+            "selfDeclaredMadeForKids": made_for_kids,
+            "embeddable": True,
+        },
+    }
+
+
 class YouTubeClient:
     def __init__(
         self, client_id: str, client_secret: str, refresh_token: str, timeout: float = 60
@@ -367,9 +413,32 @@ class YouTubeClient:
         if status in (200, 201):
             return size
         if status == 308:
-            ranges = {k.lower(): v for k, v in headers.items()}.get("range", "")
-            return int(ranges.split("-")[-1]) + 1 if ranges else 0
+            return _range_end(headers)
         raise _error_from(status, raw)
+
+    def _piece(self, session_url: str, handle, sent: int, size: int, chunk_bytes: int):
+        """Send the next piece. Returns (HTTP status, headers, body); -1 for a network problem."""
+        handle.seek(sent)
+        piece = handle.read(chunk_bytes)
+        end = sent + len(piece) - 1
+        try:
+            return self._send(
+                session_url,
+                {
+                    "Content-Length": str(len(piece)),
+                    "Content-Type": "video/mp4",
+                    "Content-Range": f"bytes {sent}-{end}/{size}",
+                },
+                piece,
+            )
+        except (OSError, http.client.HTTPException) as exc:
+            return -1, {}, str(exc).encode()
+
+    def _resume_point(self, session_url: str, size: int, sent: int) -> int:
+        try:
+            return self._uploaded_so_far(session_url, size)
+        except (OSError, http.client.HTTPException, YouTubeError):
+            return sent  # try the same piece again
 
     def upload(
         self,
@@ -377,61 +446,29 @@ class YouTubeClient:
         title: str,
         description: str = "",
         tags: list[str] | None = None,
-        privacy: str = "private",
-        category_id: str = "24",
-        language: str = "",
-        made_for_kids: bool = False,
-        on_progress=None,
-        sleep=time.sleep,
-        chunk_bytes: int = CHUNK_BYTES,
+        **options,
     ) -> str:
-        """Upload a video and return its YouTube video ID."""
+        """Upload a video and return its YouTube video ID.
+
+        options: privacy, category_id, language, made_for_kids (see upload_metadata),
+        on_progress (called with 0..1), sleep, chunk_bytes.
+        """
         path = Path(path)
         size = path.stat().st_size
-        privacy = privacy if privacy in PRIVACY else "private"
-        snippet = {
-            "title": video_title(title),
-            "description": video_description(description),
-            "tags": tags or [],
-            "categoryId": str(category_id or "24"),
-        }
-        if language:
-            snippet["defaultLanguage"] = language
-            snippet["defaultAudioLanguage"] = language
-        metadata = {
-            "snippet": snippet,
-            "status": {
-                "privacyStatus": privacy,
-                "selfDeclaredMadeForKids": made_for_kids,
-                "embeddable": True,
-            },
-        }
-        session_url = self._start_upload(size, metadata)
+        on_progress = options.pop("on_progress", None)
+        sleep = options.pop("sleep", time.sleep)
+        chunk_bytes = options.pop("chunk_bytes", CHUNK_BYTES)
+        session_url = self._start_upload(size, upload_metadata(title, description, tags, **options))
         sent, failures = 0, 0
         with path.open("rb") as handle:
             while True:
-                handle.seek(sent)
-                piece = handle.read(chunk_bytes)
-                end = sent + len(piece) - 1
-                try:
-                    status, headers, raw = self._send(
-                        session_url,
-                        {
-                            "Content-Length": str(len(piece)),
-                            "Content-Type": "video/mp4",
-                            "Content-Range": f"bytes {sent}-{end}/{size}",
-                        },
-                        piece,
-                    )
-                except (OSError, http.client.HTTPException) as exc:
-                    status, headers, raw = -1, {}, str(exc).encode()
+                status, headers, raw = self._piece(session_url, handle, sent, size, chunk_bytes)
                 if status in (200, 201):
                     if on_progress:
                         on_progress(1.0)
                     return json.loads(raw.decode("utf-8"))["id"]
                 if status == 308:  # piece received, send the next one
-                    ranges = {k.lower(): v for k, v in headers.items()}.get("range", "")
-                    before, sent = sent, int(ranges.split("-")[-1]) + 1 if ranges else 0
+                    before, sent = sent, _range_end(headers)
                     if sent > before:
                         failures = 0
                         if on_progress and size:
@@ -447,10 +484,7 @@ class YouTubeClient:
                         transient=True,
                     )
                 sleep(min(2**failures, 60))
-                try:
-                    sent = self._uploaded_so_far(session_url, size)
-                except (OSError, http.client.HTTPException, YouTubeError):
-                    pass  # try the same piece again
+                sent = self._resume_point(session_url, size, sent)
 
     def set_thumbnail(self, video_id: str, image: Path) -> bool:
         """Custom thumbnail. Needs a phone-verified channel; returns False if not allowed."""

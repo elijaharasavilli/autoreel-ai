@@ -93,12 +93,8 @@ def _previous_part(session, post: ScheduledPost) -> ScheduledPost | None:
     )
 
 
-def _job_payload(post_id: str, settings: Settings) -> tuple[dict | None, str]:
-    """The post as the server needs it (no files yet), or (None, why it must wait)."""
-    from autoreel.captions.service import final_caption, get_post
-    from autoreel.publish.account import account_for_post, list_accounts
-    from autoreel.publish.publisher import part_out_message
-
+def _post_facts(post_id: str) -> tuple[dict | None, str]:
+    """Title, time, series and the link to the previous part. Or (None, why it must wait)."""
     with session_scope() as session:
         post = session.get(ScheduledPost, post_id)
         clip = session.get(Clip, post.clip_id)
@@ -111,55 +107,77 @@ def _job_payload(post_id: str, settings: Settings) -> tuple[dict | None, str]:
                 after_job = session.get(RelayJob, previous.id).job_id
             else:
                 return None, "waiting for the previous part"
-        title, scheduled_at = post.title, post.scheduled_at
-        video_id, part = post.video_id, clip.part_number if clip else None
-        clip_id = post.clip_id
+        return {
+            "title": post.title,
+            "scheduled_at": post.scheduled_at,
+            "video_id": post.video_id,
+            "part": clip.part_number if clip else None,
+            "clip_id": post.clip_id,
+            "after_job": after_job,
+            "comment_on": comment_on,
+            "previous_url": previous_url,
+        }, ""
 
-    meta = get_post(clip_id)
+
+def _youtube_payload(post_id: str, facts: dict, account, settings: Settings) -> dict:
+    from autoreel.publish.youtube_publisher import youtube_text
+
+    yt_title, description, tags = youtube_text(post_id, settings)
+    return {
+        "platform": "youtube",
+        "yt_title": yt_title,
+        "description": description,
+        "tags": tags,
+        "privacy": account.youtube_privacy(settings),
+        "category_id": settings.youtube_category_id,
+        "language": account.language,
+        "after_job": facts["after_job"],
+        "previous_url": facts["previous_url"],
+    }
+
+
+def _instagram_payload(facts: dict, meta, settings: Settings) -> dict:
+    from autoreel.captions.service import final_caption
+    from autoreel.publish.publisher import part_out_message
+
+    part, comment_text = facts["part"], None
+    if part and part > 1 and settings.publish_next_part_comment:
+        comment_text = part_out_message(facts["video_id"], part)
+    return {
+        "caption": final_caption(meta),
+        "after_job": facts["after_job"],
+        "comment_on_media": facts["comment_on"],
+        "comment_text": comment_text,
+        "share_to_feed": settings.publish_share_to_feed,
+    }
+
+
+def _job_payload(post_id: str, settings: Settings) -> tuple[dict | None, str]:
+    """The post as the server needs it (no files yet), or (None, why it must wait)."""
+    from autoreel.captions.service import get_post
+    from autoreel.publish.account import account_for_post, list_accounts
+
+    facts, why = _post_facts(post_id)
+    if facts is None:
+        return None, why
+    meta = get_post(facts["clip_id"])
     if meta is None or not meta.caption.strip():
         return None, "no caption yet"
     account = account_for_post(post_id, settings)
     if account is None:
         return None, "no account"
     many = len(list_accounts(settings)) > 1
-    if account.is_youtube:
-        from autoreel.publish.publisher import youtube_text
-
-        yt_title, description, tags = youtube_text(post_id, settings)
-        return {
-            "platform": "youtube",
-            "account": account.key,
-            "label": account.name if many else "",
-            "title": title,
-            "scheduled_at": scheduled_at.astimezone(UTC).isoformat(),
-            "yt_title": yt_title,
-            "description": description,
-            "tags": tags,
-            "privacy": account.youtube_privacy(settings),
-            "category_id": settings.youtube_category_id,
-            "language": account.language,
-            "after_job": after_job,
-            "previous_url": previous_url,
-            "series": video_id,
-            "part": part,
-        }, ""
-    comment_text = None
-    if part and part > 1 and settings.publish_next_part_comment:
-        comment_text = part_out_message(video_id, part)
-    payload = {
+    common = {
         "account": account.key,
         "label": account.name if many else "",
-        "title": title,
-        "scheduled_at": scheduled_at.astimezone(UTC).isoformat(),
-        "caption": final_caption(meta),
-        "after_job": after_job,
-        "comment_on_media": comment_on,
-        "comment_text": comment_text,
-        "share_to_feed": settings.publish_share_to_feed,
-        "series": video_id,
-        "part": part,
+        "title": facts["title"],
+        "scheduled_at": facts["scheduled_at"].astimezone(UTC).isoformat(),
+        "series": facts["video_id"],
+        "part": facts["part"],
     }
-    return payload, ""
+    if account.is_youtube:
+        return {**common, **_youtube_payload(post_id, facts, account, settings)}, ""
+    return {**common, **_instagram_payload(facts, meta, settings)}, ""
 
 
 def _hash(payload: dict) -> str:
@@ -246,21 +264,8 @@ def _send(transport, job_id: str, revision: int, payload: dict, state: str = "ac
 
 
 # ------------------------------------------------------------------ handover
-def handover(
-    settings: Settings | None = None, transport=None, now: datetime | None = None, files_for=None
-) -> HandoverResult:
-    """Send posts due soon to the server, and any changes to posts already there."""
-    settings = settings or get_settings()
-    if transport is None:
-        from autoreel.relay.transport import transport_from_settings
-
-        transport = transport_from_settings(settings)
-    files_for = files_for or _files_for
-    now = now or datetime.now(UTC)
-    window_end = now + timedelta(hours=settings.relay_handover_hours)
-    result = HandoverResult()
-
-    # 1. Posts changed here after they were sent: cancelled, turned into drafts, failed
+def _send_cancellations(transport, result: HandoverResult) -> None:
+    """Posts changed here after they were sent (cancelled, turned into drafts): tell the server."""
     with session_scope() as session:
         stale = []
         for row in session.query(RelayJob).filter(RelayJob.sent_state == "active").all():
@@ -280,9 +285,11 @@ def handover(
             row.revision, row.sent_state, row.remote_status = revision + 1, "cancelled", "cancelled"
         result.cancelled.append(title)
 
-    # 2. New posts due soon, and changes to posts already on the server
+
+def _candidates(window_end: datetime) -> list[tuple[str, str]]:
+    """Posts due soon, and posts already on the server (they may have changed)."""
     with session_scope() as session:
-        candidates = [
+        return [
             (p.id, p.title)
             for p in session.query(ScheduledPost)
             .filter(ScheduledPost.status == PostStatus.SCHEDULED)
@@ -290,54 +297,121 @@ def handover(
             .all()
             if p.scheduled_at <= window_end or is_on_server(session, p.id)
         ]
-    for post_id, title in candidates:
-        payload, why = _job_payload(post_id, settings)
-        if payload is None:
-            result.waiting.append(f"{title} ({why})")
-            continue
-        digest = _hash(payload)
-        with session_scope() as session:
-            row = session.get(RelayJob, post_id)
-            known = (
-                row is not None and row.sent_state == "active" and row.remote_status in ON_SERVER
-            )
-            job_id, revision, same = (
-                (row.job_id, row.revision, row.sent_hash == digest) if known else ("", 0, False)
-            )
-        if known and same:
-            continue
-        try:
-            if known:  # already on the server: send the change only
-                revision += 1
-                _send(transport, job_id, revision, {**payload, "files": REMOTE_NAMES})
-                result.updated.append(title)
-            else:
-                job_id = uuid.uuid4().hex
-                if not _claim(post_id, job_id):
-                    continue  # the laptop is posting it right now
-                files = files_for(post_id, settings)
-                for kind, path in files.items():
-                    transport.put(Path(path), f"files/{job_id}/{REMOTE_NAMES[kind]}")
-                names = {k: REMOTE_NAMES[k] for k in files}
-                _send(transport, job_id, 0, {**payload, "files": names})
-                result.sent.append(title)
-        except Exception as exc:  # network down, render failed...: try again next round
-            log.warning("Could not hand over %s: %s", title, exc)
-            result.errors.append(f"{title}: {exc}")
-            if not known:
-                _release(post_id, str(exc))
-            continue
-        with session_scope() as session:
-            row = session.get(RelayJob, post_id)
-            row.revision, row.sent_hash = revision, digest
-            row.sent_scheduled_at = payload["scheduled_at"] and datetime.fromisoformat(
-                payload["scheduled_at"]
-            )
-            row.remote_status = "sent" if row.remote_status == "sending" else row.remote_status
+
+
+def _known_job(post_id: str, digest: str) -> tuple[bool, str, int, bool]:
+    """(already on the server?, job id, revision, unchanged since it was sent?)"""
+    with session_scope() as session:
+        row = session.get(RelayJob, post_id)
+        known = row is not None and row.sent_state == "active" and row.remote_status in ON_SERVER
+        if not known:
+            return False, "", 0, False
+        return True, row.job_id, row.revision, row.sent_hash == digest
+
+
+def _send_new(transport, post_id: str, payload: dict, settings, files_for) -> str | None:
+    """Upload the files and the job. Returns the new job id, or None if the laptop has it."""
+    job_id = uuid.uuid4().hex
+    if not _claim(post_id, job_id):
+        return None  # the laptop is posting it right now
+    files = files_for(post_id, settings)
+    for kind, path in files.items():
+        transport.put(Path(path), f"files/{job_id}/{REMOTE_NAMES[kind]}")
+    _send(transport, job_id, 0, {**payload, "files": {k: REMOTE_NAMES[k] for k in files}})
+    return job_id
+
+
+def _remember_sent(post_id: str, revision: int, digest: str, payload: dict) -> None:
+    with session_scope() as session:
+        row = session.get(RelayJob, post_id)
+        row.revision, row.sent_hash = revision, digest
+        row.sent_scheduled_at = payload["scheduled_at"] and datetime.fromisoformat(
+            payload["scheduled_at"]
+        )
+        row.remote_status = "sent" if row.remote_status == "sending" else row.remote_status
+
+
+def _hand_over_one(post_id, title, transport, settings, files_for, result) -> None:
+    payload, why = _job_payload(post_id, settings)
+    if payload is None:
+        result.waiting.append(f"{title} ({why})")
+        return
+    digest = _hash(payload)
+    known, job_id, revision, same = _known_job(post_id, digest)
+    if known and same:
+        return
+    try:
+        if known:  # already on the server: send the change only
+            revision += 1
+            _send(transport, job_id, revision, {**payload, "files": REMOTE_NAMES})
+            result.updated.append(title)
+        elif _send_new(transport, post_id, payload, settings, files_for) is None:
+            return
+        else:
+            result.sent.append(title)
+    except Exception as exc:  # network down, render failed...: try again next round
+        log.warning("Could not hand over %s: %s", title, exc)
+        result.errors.append(f"{title}: {exc}")
+        if not known:
+            _release(post_id, str(exc))
+        return
+    _remember_sent(post_id, revision, digest, payload)
+
+
+def handover(
+    settings: Settings | None = None, transport=None, now: datetime | None = None, files_for=None
+) -> HandoverResult:
+    """Send posts due soon to the server, and any changes to posts already there."""
+    settings = settings or get_settings()
+    if transport is None:
+        from autoreel.relay.transport import transport_from_settings
+
+        transport = transport_from_settings(settings)
+    files_for = files_for or _files_for
+    now = now or datetime.now(UTC)
+    result = HandoverResult()
+    _send_cancellations(transport, result)
+    window_end = now + timedelta(hours=settings.relay_handover_hours)
+    for post_id, title in _candidates(window_end):
+        _hand_over_one(post_id, title, transport, settings, files_for, result)
     return result
 
 
 # ------------------------------------------------------------------ results
+def _apply_result(session, row, info: dict, result: SyncResult) -> ScheduledPost | None:
+    """Update one post from the server's answer. Returns the post if it was just published."""
+    status = info.get("status", "")
+    post = session.get(ScheduledPost, row.post_id)
+    row.remote_message = info.get("message")
+    waiting_here = post is not None and post.status == PostStatus.SCHEDULED
+    if status == "published":
+        row.remote_status = "published"
+        if post is not None and post.status != PostStatus.PUBLISHED:
+            _mark_published(session, post, info)
+            result.published.append(post.title)
+            return post
+    elif status == "failed":
+        row.remote_status = "failed"
+        if waiting_here:
+            post.status = PostStatus.FAILED
+            post.last_error = f"Cloud server: {info.get('message', '')}"[:1000]
+            result.failed.append(post.title)
+    elif status == "cancelled":
+        row.remote_status = "cancelled"
+    elif status in ON_SERVER:
+        row.remote_status = status
+        if waiting_here:
+            post.last_error = info.get("message") or None
+    return None
+
+
+def _already_known(row, info: dict) -> bool:
+    if row is None or row.remote_status in ("published",):
+        return True
+    # a failure already recorded: don't undo a retry (retry-failed) with an old result
+    return row.remote_status == "failed" and info.get("status") == "failed"
+
+
 def sync_results(settings: Settings | None = None, transport=None) -> SyncResult:
     """Read what the server did and update the posts here (silently: the server
     already sent the Telegram messages)."""
@@ -352,37 +426,16 @@ def sync_results(settings: Settings | None = None, transport=None) -> SyncResult
         return result
     data = json.loads(text)
     result.server_time = data.get("updated_at", "")
-    jobs = data.get("jobs", {})
     with session_scope() as session:
         rows = {r.job_id: r for r in session.query(RelayJob).all()}
         newly_published = []
-        for job_id, info in jobs.items():
+        for job_id, info in data.get("jobs", {}).items():
             row = rows.get(job_id)
-            if row is None or row.remote_status in ("published",):
+            if _already_known(row, info):
                 continue
-            if row.remote_status == "failed" and info.get("status") == "failed":
-                continue  # already known: don't undo a retry (retry-failed) with an old result
-            status = info.get("status", "")
-            post = session.get(ScheduledPost, row.post_id)
-            row.remote_message = info.get("message")
-            if status == "published":
-                row.remote_status = "published"
-                if post is not None and post.status != PostStatus.PUBLISHED:
-                    _mark_published(session, post, info)
-                    newly_published.append((post, info))
-                    result.published.append(post.title)
-            elif status == "failed":
-                row.remote_status = "failed"
-                if post is not None and post.status == PostStatus.SCHEDULED:
-                    post.status = PostStatus.FAILED
-                    post.last_error = f"Cloud server: {info.get('message', '')}"[:1000]
-                    result.failed.append(post.title)
-            elif status == "cancelled":
-                row.remote_status = "cancelled"
-            elif status in ON_SERVER:
-                row.remote_status = status
-                if post is not None and post.status == PostStatus.SCHEDULED:
-                    post.last_error = info.get("message") or None
+            post = _apply_result(session, row, info, result)
+            if post is not None:
+                newly_published.append((post, info))
         session.flush()  # every new media id is known before linking the comments
         for post, info in newly_published:
             _record_comment(session, post, info)

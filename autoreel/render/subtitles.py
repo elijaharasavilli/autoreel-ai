@@ -86,34 +86,21 @@ def group_captions(words: list[Word]) -> list[Caption]:
     return captions
 
 
-def _style(name, rs, size, colours, border_style, outline, shadow, alignment, margin_v) -> str:
+def _style(name, rs, size, colours, border: tuple, place: tuple) -> str:
+    """One ASS style line.
+
+    colours: (primary, secondary, outline, back); border: (style, outline width, shadow);
+    place: (alignment on the numpad, 1 to 9; vertical margin).
+    """
     primary, secondary, outline_colour, back = colours
+    border_style, outline, shadow = border
+    alignment, margin_v = place
     side = round(rs.width * 0.08)
     values = [
-        name,
-        rs.font,
-        size,
-        primary,
-        secondary,
-        outline_colour,
-        back,
-        -1,
-        0,
-        0,
-        0,
-        100,
-        100,
-        0,
-        0,  # bold, italic, underline, strikeout, scale, spacing, angle
-        border_style,
-        outline,
-        shadow,
-        alignment,
-        side,
-        side,
-        margin_v,
-        1,
-    ]
+        name, rs.font, size, primary, secondary, outline_colour, back,
+        -1, 0, 0, 0, 100, 100, 0, 0,  # bold, italic, underline, strikeout, scale, spacing, angle
+        border_style, outline, shadow, alignment, side, side, margin_v, 1,
+    ]  # fmt: skip
     return "Style: " + ",".join(str(v) for v in values)
 
 
@@ -131,7 +118,7 @@ def _styles(rs: RenderSettings) -> list[str]:
     )
     if rs.theme == "boxed":  # white text on a dark see-through box
         caption = _style(
-            "Caption", rs, size, (WHITE, WHITE, BOX, BOX), 3, outline * 3, 0, 2, caption_margin
+            "Caption", rs, size, (WHITE, WHITE, BOX, BOX), (3, outline * 3, 0), (2, caption_margin)
         )
     else:  # bold and minimal: white text with a black outline
         caption = _style(
@@ -139,33 +126,15 @@ def _styles(rs: RenderSettings) -> list[str]:
             rs,
             size,
             (WHITE, WHITE, BLACK, SHADOW),
-            1,
-            outline,
-            outline // 2,
-            2,
-            caption_margin,
+            (1, outline, outline // 2),
+            (2, caption_margin),
         )
     hook = _style(
-        "Hook",
-        rs,
-        round(h * 0.034),
-        (BLACK, BLACK, WHITE, WHITE),
-        3,
-        round(h * 0.012),
-        0,
-        8,
-        hook_margin,
-    )
+        "Hook", rs, round(h * 0.034), (BLACK, BLACK, WHITE, WHITE), (3, round(h * 0.012), 0),
+        (8, hook_margin),
+    )  # fmt: skip
     cta = _style(  # end-of-clip "Follow for more", centred on screen
-        "CTA",
-        rs,
-        round(h * 0.042),
-        (BLACK, BLACK, WHITE, WHITE),
-        3,
-        round(h * 0.016),
-        0,
-        5,
-        0,
+        "CTA", rs, round(h * 0.042), (BLACK, BLACK, WHITE, WHITE), (3, round(h * 0.016), 0), (5, 0)
     )
     return ["[V4+ Styles]", f"Format: {fields}", caption, hook, cta]
 

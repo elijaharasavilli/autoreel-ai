@@ -172,6 +172,42 @@ def process_video_file(path: Path, settings: Settings | None = None, steps=None)
     return continue_video(result.video_id, path.name, name_note, settings, steps)
 
 
+def _transcribe(video_id: str, settings: Settings, steps: dict, retranscribe: bool) -> None:
+    if "transcribe" in steps:
+        steps["transcribe"](video_id)
+        return
+    from autoreel.publish.account import speech_language
+
+    transcribe_video(video_id, language=speech_language(video_id, settings), force=retranscribe)
+
+
+def _subtitle_note(video_id: str, steps: dict) -> str:
+    try:
+        detection = steps.get("detect", detect_and_save)(video_id)
+        if detection.has_captions:
+            return " The video already has subtitles, so AutoReel won't add its own."
+    except Exception as exc:  # never stop the pipeline for this check
+        log.warning("Subtitle check failed: %s", exc)
+    return ""
+
+
+def _approve_and_schedule(video_id: str, settings: Settings, result: PipelineResult) -> None:
+    """Full mode: approve the best parts, write captions and put them in the queue."""
+    approved = choose_clips_to_approve(video_id, settings)
+    with session_scope() as session:
+        for clip in session.query(Clip).filter(Clip.id.in_(approved)).all():
+            clip.status = ClipStatus.APPROVED
+    result.clips_approved = len(approved)
+    if not approved:
+        return
+    generate_captions(video_id)
+    try:  # parts are rendered later, shortly before posting
+        outcomes = schedule_clips(video_id)
+        result.posts_scheduled = sum(o.post_id is not None for o in outcomes)
+    except ScheduleError as exc:
+        result.message = str(exc)
+
+
 def continue_video(
     video_id: str,
     file_name: str,
@@ -187,38 +223,13 @@ def continue_video(
     steps = steps or {}
     result = PipelineResult(file_name, video_id)
     try:
-        if "transcribe" in steps:
-            steps["transcribe"](video_id)
-        else:
-            from autoreel.publish.account import speech_language
-
-            transcribe_video(
-                video_id, language=speech_language(video_id, settings), force=retranscribe
-            )
-        subtitle_note = ""
-        try:
-            detection = steps.get("detect", detect_and_save)(video_id)
-            if detection.has_captions:
-                subtitle_note = " The video already has subtitles, so AutoReel won't add its own."
-        except Exception as exc:  # never stop the pipeline for this check
-            log.warning("Subtitle check failed: %s", exc)
+        _transcribe(video_id, settings, steps, retranscribe)
+        subtitle_note = _subtitle_note(video_id, steps)
         mode = ProcessingMode(settings.autopilot_clip_mode)
         planned = steps.get("plan", plan_clips)(video_id, mode)
         result.clips_planned = len(planned.clips)
-
         if settings.autopilot_mode == "full":
-            approved = choose_clips_to_approve(video_id, settings)
-            with session_scope() as session:
-                for clip in session.query(Clip).filter(Clip.id.in_(approved)).all():
-                    clip.status = ClipStatus.APPROVED
-            result.clips_approved = len(approved)
-            if approved:
-                generate_captions(video_id)
-                try:  # parts are rendered later, shortly before posting
-                    outcomes = schedule_clips(video_id)
-                    result.posts_scheduled = sum(o.post_id is not None for o in outcomes)
-                except ScheduleError as exc:
-                    result.message = str(exc)
+            _approve_and_schedule(video_id, settings, result)
             result.message = result.message or (
                 f"{name_note} {result.clips_approved} part(s) approved and "
                 f"{result.posts_scheduled} scheduled.{subtitle_note}"

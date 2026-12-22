@@ -40,6 +40,74 @@ class TunnelError(Exception):
     pass
 
 
+def byte_range(header: str, size: int) -> tuple[int, int] | None:
+    """The (first, last) byte a Range header asks for, or None for the whole file."""
+    match = re.match(r"bytes=(\d*)-(\d*)", header or "")
+    if not match or not (match.group(1) or match.group(2)):
+        return None
+    if match.group(1):
+        start = int(match.group(1))
+        end = int(match.group(2)) if match.group(2) else size - 1
+    else:
+        start, end = max(size - int(match.group(2)), 0), size - 1
+    return start, min(end, size - 1)
+
+
+class _FileHandler(BaseHTTPRequestHandler):
+    """Serves the files of one FileServer (whole, or the byte range asked for)."""
+
+    files: dict = {}
+
+    def log_message(self, *_args) -> None:  # keep the console quiet
+        pass
+
+    def _headers(self, file_path: Path) -> tuple[int, int]:
+        size = file_path.stat().st_size
+        content_type = mimetypes.guess_type(file_path.name)[0] or "application/octet-stream"
+        wanted = byte_range(self.headers.get("Range", ""), size)
+        if wanted:
+            start, end = wanted
+            self.send_response(206)
+            self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+        else:
+            start, end = 0, size - 1
+            self.send_response(200)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(end - start + 1))
+        self.send_header("Accept-Ranges", "bytes")
+        self.end_headers()
+        return start, end
+
+    def _body(self, file_path: Path, start: int, end: int) -> None:
+        with open(file_path, "rb") as f:
+            f.seek(start)
+            remaining = end - start + 1
+            while remaining > 0:
+                chunk = f.read(min(CHUNK, remaining))
+                if not chunk:
+                    break
+                try:
+                    self.wfile.write(chunk)
+                except (ConnectionError, OSError):
+                    return
+                remaining -= len(chunk)
+
+    def _send(self, with_body: bool) -> None:
+        file_path = self.files.get(self.path.split("?", 1)[0])
+        if file_path is None or not file_path.exists():
+            self.send_error(404)
+            return
+        start, end = self._headers(file_path)
+        if with_body:
+            self._body(file_path, start, end)
+
+    def do_GET(self) -> None:  # noqa: N802
+        self._send(True)
+
+    def do_HEAD(self) -> None:  # noqa: N802
+        self._send(False)
+
+
 class FileServer:
     """Serves only the given files, each at a secret random address. Supports Range requests."""
 
@@ -52,58 +120,8 @@ class FileServer:
         return f"/{self.secret}/{Path(file_path).name}"
 
     def start(self) -> int:
-        files = self.files
-
-        class Handler(BaseHTTPRequestHandler):
-            def log_message(self, *_args) -> None:  # keep the console quiet
-                pass
-
-            def _send(self, with_body: bool) -> None:
-                file_path = files.get(self.path.split("?", 1)[0])
-                if file_path is None or not file_path.exists():
-                    self.send_error(404)
-                    return
-                size = file_path.stat().st_size
-                content_type = mimetypes.guess_type(file_path.name)[0] or "application/octet-stream"
-                start, end = 0, size - 1
-                match = re.match(r"bytes=(\d*)-(\d*)", self.headers.get("Range", ""))
-                if match and (match.group(1) or match.group(2)):
-                    if match.group(1):
-                        start = int(match.group(1))
-                        end = int(match.group(2)) if match.group(2) else size - 1
-                    else:
-                        start = max(size - int(match.group(2)), 0)
-                    end = min(end, size - 1)
-                    self.send_response(206)
-                    self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
-                else:
-                    self.send_response(200)
-                self.send_header("Content-Type", content_type)
-                self.send_header("Content-Length", str(end - start + 1))
-                self.send_header("Accept-Ranges", "bytes")
-                self.end_headers()
-                if not with_body:
-                    return
-                with open(file_path, "rb") as f:
-                    f.seek(start)
-                    remaining = end - start + 1
-                    while remaining > 0:
-                        chunk = f.read(min(CHUNK, remaining))
-                        if not chunk:
-                            break
-                        try:
-                            self.wfile.write(chunk)
-                        except (ConnectionError, OSError):
-                            return
-                        remaining -= len(chunk)
-
-            def do_GET(self) -> None:  # noqa: N802
-                self._send(True)
-
-            def do_HEAD(self) -> None:  # noqa: N802
-                self._send(False)
-
-        self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        handler = type("Handler", (_FileHandler,), {"files": self.files})
+        self._server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
         threading.Thread(target=self._server.serve_forever, daemon=True).start()
         return self._server.server_address[1]
 

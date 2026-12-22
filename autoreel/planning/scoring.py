@@ -134,73 +134,82 @@ def hook_points(text: str) -> tuple[float, list[str]]:
     return min(points, 25.0), reasons
 
 
-def score_clip(
-    ctx: PlanContext, first: int, last: int
-) -> tuple[float, float, list[str], list[str]]:
-    """Return (score 0-100, confidence 0-1, explanation lines, quality flags)."""
-    rules = ctx.rules
-    duration = ctx.span(first, last)
-    last_text = ctx.sentences[last].text.strip()
-    explanation: list[str] = []
-
-    hook, hook_reasons = hook_points(ctx.sentences[first].text)
-    explanation.append(
-        f"Hook {hook:.0f}/25" + (f" ({', '.join(hook_reasons)})" if hook_reasons else "")
-    )
-
-    ends_cleanly = last_text.endswith(SENTENCE_ENDINGS)
-    complete = (
-        (8.0 if ends_cleanly else 0.0) + 10.0 * ctx.cut_after(last) + 7.0 * ctx.cut_before(first)
-    )
-    explanation.append(
-        f"Completeness {complete:.0f}/25 (start cut {ctx.cut_before(first):.2f}, "
-        f"end cut {ctx.cut_after(last):.2f})"
-    )
-
+def _coherence(ctx: PlanContext, first: int, last: int) -> float:
     if last > first and len(ctx.adjacent_sorted):
         mean_sim = float(ctx.adjacent[first:last].mean())
         percentile = np.searchsorted(ctx.adjacent_sorted, mean_sim) / len(ctx.adjacent_sorted)
     else:
         percentile = 0.5
-    coherence = 20.0 * float(percentile)
-    explanation.append(f"Stays on topic {coherence:.0f}/20")
+    return 20.0 * float(percentile)
 
+
+def _energy(ctx: PlanContext, first: int, last: int, duration: float) -> tuple[float, float]:
+    """(energy points out of 15, speech pace compared with this video's typical pace)."""
     text = ctx.text(first, last)
     words = _WORD.findall(text)
     ratio = (len(words) / max(duration, 0.1)) / max(ctx.median_wps, 0.1)
     energy = 12.0 * min(max((ratio - 0.7) / 0.6, 0.0), 1.0)
     energy += min(text.count("!"), 2) * 1.0
     energy += min(len(INTENSITY_WORDS & {w.lower() for w in words}), 1) * 1.0
-    energy = min(energy, 15.0)
-    explanation.append(f"Energy {energy:.0f}/15 (speech pace {ratio:.2f}x typical)")
+    return min(energy, 15.0), ratio
 
-    fit = 15.0 * (1 - min(abs(duration - rules.preferred_seconds) / rules.preferred_seconds, 1.0))
-    explanation.append(
-        f"Length fit {fit:.0f}/15 ({duration:.0f}s vs {rules.preferred_seconds:.0f}s)"
-    )
 
-    score = round(hook + complete + coherence + energy + fit, 1)
-    confidence = round(
-        0.35 * ctx.cut_before(first) + 0.35 * ctx.cut_after(last) + (0.3 if ends_cleanly else 0.0),
-        3,
-    )
-
-    flags: list[str] = []
-    if first > 0 and (
-        starts_mid_thought(ctx.sentences[first].text) or ctx.cut_before(first) < 0.15
-    ):
-        flags.append("starts_mid_thought")
-    if last < ctx.count - 1 and (not ends_cleanly or ctx.cut_after(last) < 0.15):
-        flags.append("ends_mid_thought")
-    if duration < rules.min_seconds:
-        flags.append("shorter_than_min")
-    if duration > rules.max_seconds:
-        flags.append("longer_than_max")
-    if duration > rules.hard_max_seconds:
-        flags.append("over_platform_limit")
+def _flags(ctx, first, last, duration, ends_cleanly, confidence) -> list[str]:
+    rules = ctx.rules
+    checks = [
+        (
+            first > 0
+            and (starts_mid_thought(ctx.sentences[first].text) or ctx.cut_before(first) < 0.15),
+            "starts_mid_thought",
+        ),
+        (
+            last < ctx.count - 1 and (not ends_cleanly or ctx.cut_after(last) < 0.15),
+            "ends_mid_thought",
+        ),
+        (duration < rules.min_seconds, "shorter_than_min"),
+        (duration > rules.max_seconds, "longer_than_max"),
+        (duration > rules.hard_max_seconds, "over_platform_limit"),
+    ]
+    flags = [name for bad, name in checks if bad]
     gaps = [ctx.sentences[k + 1].start - ctx.sentences[k].end for k in range(first, last)]
     if gaps and max(gaps) > 3.0:
         flags.append("long_silence_inside")
     if confidence < 0.4:
         flags.append("low_confidence")
-    return score, confidence, explanation, flags
+    return flags
+
+
+def score_clip(
+    ctx: PlanContext, first: int, last: int
+) -> tuple[float, float, list[str], list[str]]:
+    """Return (score 0-100, confidence 0-1, explanation lines, quality flags)."""
+    rules = ctx.rules
+    duration = ctx.span(first, last)
+    ends_cleanly = ctx.sentences[last].text.strip().endswith(SENTENCE_ENDINGS)
+
+    hook, hook_reasons = hook_points(ctx.sentences[first].text)
+    complete = (
+        (8.0 if ends_cleanly else 0.0) + 10.0 * ctx.cut_after(last) + 7.0 * ctx.cut_before(first)
+    )
+    coherence = _coherence(ctx, first, last)
+    energy, ratio = _energy(ctx, first, last, duration)
+    fit = 15.0 * (1 - min(abs(duration - rules.preferred_seconds) / rules.preferred_seconds, 1.0))
+    explanation = [
+        f"Hook {hook:.0f}/25" + (f" ({', '.join(hook_reasons)})" if hook_reasons else ""),
+        f"Completeness {complete:.0f}/25 (start cut {ctx.cut_before(first):.2f}, "
+        f"end cut {ctx.cut_after(last):.2f})",
+        f"Stays on topic {coherence:.0f}/20",
+        f"Energy {energy:.0f}/15 (speech pace {ratio:.2f}x typical)",
+        f"Length fit {fit:.0f}/15 ({duration:.0f}s vs {rules.preferred_seconds:.0f}s)",
+    ]
+    score = round(hook + complete + coherence + energy + fit, 1)
+    confidence = round(
+        0.35 * ctx.cut_before(first) + 0.35 * ctx.cut_after(last) + (0.3 if ends_cleanly else 0.0),
+        3,
+    )
+    return (
+        score,
+        confidence,
+        explanation,
+        _flags(ctx, first, last, duration, ends_cleanly, confidence),
+    )

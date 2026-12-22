@@ -1,6 +1,7 @@
 """The weekly report: what happened, how it went, and what comes next."""
 
 import shutil
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -21,26 +22,23 @@ def _latest_views(session, post_id: str) -> int | None:
     return snap.views if snap else None
 
 
-def build_weekly_text(now: datetime | None = None, settings: Settings | None = None) -> str:
-    settings = settings or get_settings()
-    now = (now or datetime.now(UTC)).astimezone(UTC)
-    week_ago = now - timedelta(days=7)
-    next_week = now + timedelta(days=7)
-    lines = [
-        "AutoReel weekly report",
-        f"{as_local(week_ago):%d %b} - {as_local(now):%d %b %Y}",
-        "",
-    ]
+@dataclass
+class _Week:
+    published: list  # (post, views or None)
+    upcoming: list  # (title, local time)
+    failed: list  # (title, error)
+    new_videos: list  # file names
 
+
+def _this_week(now: datetime) -> _Week:
+    week_ago, next_week = now - timedelta(days=7), now + timedelta(days=7)
     with session_scope() as session:
         posts = session.query(ScheduledPost).all()
         published = [
-            p
-            for p in posts
-            if p.status == PostStatus.PUBLISHED
-            and p.published_at
+            p for p in posts
+            if p.status == PostStatus.PUBLISHED and p.published_at
             and as_utc(p.published_at) >= week_ago
-        ]
+        ]  # fmt: skip
         failed = [
             p for p in posts if p.status == PostStatus.FAILED and as_utc(p.scheduled_at) >= week_ago
         ]
@@ -53,68 +51,92 @@ def build_weekly_text(now: datetime | None = None, settings: Settings | None = N
             key=lambda p: as_utc(p.scheduled_at),
         )
         new_videos = [
-            v
+            v.original_filename
             for v in session.query(Video).all()
             if v.created_at and as_utc(v.created_at) >= week_ago
         ]
-        published_rows = [(p, _latest_views(session, p.id)) for p in published]
-        upcoming_rows = [(p.title, as_local(p.scheduled_at)) for p in upcoming]
-        failed_rows = [(p.title, p.last_error or "") for p in failed]
-        new_video_names = [v.original_filename for v in new_videos]
+        return _Week(
+            [(p, _latest_views(session, p.id)) for p in published],
+            [(p.title, as_local(p.scheduled_at)) for p in upcoming],
+            [(p.title, p.last_error or "") for p in failed],
+            new_videos,
+        )
 
-    lines.append(f"Posted this week: {len(published_rows)}")
-    total_views = sum(v or 0 for _, v in published_rows)
-    for post, views in sorted(published_rows, key=lambda r: -(r[1] or 0)):
+
+def _posted_lines(rows: list) -> list[str]:
+    lines = [f"Posted this week: {len(rows)}"]
+    for post, views in sorted(rows, key=lambda r: -(r[1] or 0)):
         views_text = f"{views} views" if views is not None else "no numbers yet"
         lines.append(f"- {post.title} ({views_text})")
         if post.permalink:
             lines.append(f"  {post.permalink}")
-    if published_rows:
-        lines.append(f"Total views of this week's Reels: {total_views}")
-    lines.append("")
+    if rows:
+        lines.append(f"Total views of this week's Reels: {sum(v or 0 for _, v in rows)}")
+    return lines + [""]
 
-    lines.append(f"Coming up (next 7 days): {len(upcoming_rows)}")
-    for title, when in upcoming_rows:
-        lines.append(f"- {when:%a %d %b %H:%M}  {title}")
-    if not upcoming_rows:
+
+def _upcoming_lines(rows: list) -> list[str]:
+    lines = [f"Coming up (next 7 days): {len(rows)}"]
+    lines += [f"- {when:%a %d %b %H:%M}  {title}" for title, when in rows]
+    if not rows:
         lines.append("- Nothing scheduled. Drop a new video in the inbox folder.")
-    lines.append("")
+    return lines + [""]
 
-    if new_video_names:
-        lines.append(f"New videos added: {', '.join(new_video_names)}")
-    if failed_rows:
+
+def _news_lines(week: _Week) -> list[str]:
+    lines = []
+    if week.new_videos:
+        lines.append(f"New videos added: {', '.join(week.new_videos)}")
+    if week.failed:
         lines.append("Problems:")
-        for title, error in failed_rows:
-            lines.append(f"- {title}: {error[:150]}")
-    if new_video_names or failed_rows:
-        lines.append("")
+        lines += [f"- {title}: {error[:150]}" for title, error in week.failed]
+    return lines + [""] if lines else []
 
+
+def _advice_lines() -> list[str]:
     report = build_report()
-    if report.advice:
-        lines.append("Suggestions:")
-        for advice in report.advice:
-            lines.append(
-                f"- {advice.title}: {advice.detail} ({advice.strength}, {advice.based_on} posts)"
-            )
-    else:
-        for note in report.notes:
-            lines.append(f"Note: {note}")
-    lines.append("")
+    if not report.advice:
+        return [f"Note: {note}" for note in report.notes] + [""]
+    lines = ["Suggestions:"]
+    for advice in report.advice:
+        lines.append(
+            f"- {advice.title}: {advice.detail} ({advice.strength}, {advice.based_on} posts)"
+        )
+    return lines + [""]
 
+
+def _learning_lines() -> list[str]:
     from autoreel.analytics.learning import MIN_POSTS, learn
 
     lessons = learn()
-    if lessons.ready:
-        lines.append(f"What AutoReel learned (from {lessons.based_on} Reels):")
-        lines += [f"- {insight}" for insight in lessons.insights] or ["- No clear patterns yet."]
-        lines.append("- Your top captions are now used as examples for new captions.")
-    else:
-        lines.append(
+    if not lessons.ready:
+        return [
             f"Learning: {lessons.based_on}/{MIN_POSTS} Reels with numbers so far; "
-            "caption learning starts after that."
-        )
-    lines.append("")
+            "caption learning starts after that.",
+            "",
+        ]
+    return [
+        f"What AutoReel learned (from {lessons.based_on} Reels):",
+        *([f"- {insight}" for insight in lessons.insights] or ["- No clear patterns yet."]),
+        "- Your top captions are now used as examples for new captions.",
+        "",
+    ]
 
+
+def build_weekly_text(now: datetime | None = None, settings: Settings | None = None) -> str:
+    settings = settings or get_settings()
+    now = (now or datetime.now(UTC)).astimezone(UTC)
+    week = _this_week(now)
+    lines = [
+        "AutoReel weekly report",
+        f"{as_local(now - timedelta(days=7)):%d %b} - {as_local(now):%d %b %Y}",
+        "",
+        *_posted_lines(week.published),
+        *_upcoming_lines(week.upcoming),
+        *_news_lines(week),
+        *_advice_lines(),
+        *_learning_lines(),
+    ]
     free_gb = shutil.disk_usage(settings.data_dir).free / 1024**3
     lines.append(
         f"Free disk space: {free_gb:.0f} GB"
