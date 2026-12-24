@@ -14,7 +14,7 @@ and see where it would stop. It runs in the browser, nothing to install.
 
 ## Demo video
 
-https://github.com/user-attachments/assets/eddad228-fdc9-4c83-9442-5beeba317cd4
+https://github.com/user-attachments/assets/1e7ddcbe-2a62-4688-a422-a4d5926e9bb6
 
 ## Results
 
