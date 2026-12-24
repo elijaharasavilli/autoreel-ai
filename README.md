@@ -9,6 +9,9 @@ cuts it into parts that each end on a cliffhanger, writes the captions, renders 
 with subtitles and covers, and posts them on time by itself. It runs on a normal laptop, with
 local AI, for free.
 
+**[See how it cuts](https://elijaharasavilli.github.io/autoreel-ai/)**: a story, its suspense line and every cut. Then paste your own text
+and see where it would stop. It runs in the browser, nothing to install.
+
 ## Demo video
 
 https://github.com/user-attachments/assets/eddad228-fdc9-4c83-9442-5beeba317cd4
@@ -20,7 +23,7 @@ https://github.com/user-attachments/assets/eddad228-fdc9-4c83-9442-5beeba317cd4
 | Channels | 3 Instagram channels in 3 languages (English, Telugu, Hindi), each with its own posting times |
 | Hands on work per video | Send the file to the Telegram bot (or drop it in a folder) and approve the parts. In full mode, not even that |
 | Running cost | ₹0: local models (faster-whisper, Ollama) and a free cloud server |
-| Code | About 14,000 lines of Python, 272 automated tests, CI on Python 3.11 to 3.13 |
+| Code | About 14,000 lines of Python, 284 automated tests, CI on Python 3.11 to 3.13 |
 | Always posting | A small cloud server takes over while the laptop sleeps |
 
 ## Features
@@ -95,7 +98,7 @@ itself after 3 days.
 | AI and media | faster-whisper, suspense scoring + dynamic programming, Ollama local LLM with JSON schema output, FFmpeg + ASS subtitles, Pillow |
 | Integrations | Instagram Graph API (Reels, Stories, comments, insights), YouTube Data API, Telegram Bot API + MTProto (Telethon), Cloudflare tunnel |
 | Cloud | A relay server with only the standard library, on Linux (SSH, systemd) |
-| Quality | pytest (259 tests), ruff, GitHub Actions on Python 3.11, 3.12 and 3.13 |
+| Quality | pytest (284 tests), ruff, GitHub Actions on Python 3.11, 3.12 and 3.13 |
 
 ## Quick start (Windows)
 
@@ -187,7 +190,8 @@ autoreel/
   dashboard/      Streamlit app
   media/          FFprobe, audio, locks, clean up
 docs/             setup guides
-scripts/          Windows auto start, cloud server install
+scripts/          Windows auto start, cloud server install, data of the web page
+docs/index.html   The web page that shows the cuts (docs/page: data, planner, drawings)
 tests/            259 pytest tests
 ```
 

@@ -1,0 +1,78 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AutoReel: it cuts where you want the next part</title>
+<meta name="description" content="AutoReel turns one long video into a series of Reels. See a real story, its suspense line and the places where AutoReel cuts, then try your own text.">
+<meta property="og:title" content="AutoReel: it cuts where you want the next part">
+<meta property="og:description" content="A real story, its suspense line, and every cut. Then paste your own text.">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23d9571e'/%3E%3Cpath d='M7 5h4v4H7zm0 9h4v4H7zm0 9h4v4H7zM21 5h4v4h-4zm0 9h4v4h-4zm0 9h4v4h-4z' fill='%23fff'/%3E%3C/svg%3E">
+<link rel="preload" href="page/fonts/bodoni.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="page/page.css">
+</head>
+<body>
+<header class="top"><a class="logo" href="#top">AutoReel</a><nav><a href="#line">The cuts</a><a href="#try">Try your text</a><a href="https://github.com/elijaharasavilli/autoreel-ai">Code</a></nav></header>
+
+<main id="top">
+  <section class="hero">
+    <h1>It stops right before <em>the door opens.</em></h1>
+    <p>AutoReel turns one long video into a series of Reels. It listens to the story and ends every part where people want the next one.</p>
+    <div class="table" aria-hidden="true"><div class="strip" id="stripA"></div><div class="strip second" id="stripB"></div></div>
+  </section>
+
+  <section class="dark" id="line">
+    <div class="wrap">
+      <h2>Every sentence gets a <em>suspense</em> score</h2>
+      <p class="lead">This is a seven minute ghost story, written for this page. A question, a tense word, a long pause: each one lifts the line. Touch the line to read the sentence.</p>
+      <div class="switch" role="group" aria-label="Way of cutting">
+        <button type="button" data-mode="clock" aria-pressed="false">Every 2 minutes</button>
+        <button type="button" data-mode="autoreel" aria-pressed="true">With AutoReel</button>
+      </div>
+      <figure class="graph"><svg id="graph" role="img" aria-label="Suspense of each sentence over time, with the cuts"></svg></figure>
+      <div class="said" id="said" aria-live="polite"></div>
+      <ol class="ends" id="ends"></ol>
+      <p class="small" id="sum"></p>
+    </div>
+  </section>
+
+  <section class="light" id="watch">
+    <div class="wrap watch">
+      <div>
+        <h2>Then it becomes <em>a series</em></h2>
+        <p class="lead">Each part gets a tall picture, subtitles word by word, a cover with its number, and its own time to go online. Part 2 never goes out before part 1.</p>
+        <div class="parts" id="parts" role="group" aria-label="Choose a part"></div>
+        <p class="small">The drawings stand in for your video here. In the real tool FFmpeg cuts your own film and burns in the subtitles.</p>
+      </div>
+      <div class="phone"><div class="screen" id="screen"><div class="pic" id="pic"></div><p class="sub" id="sub"></p><div class="cover" id="cover"></div><div class="bar"><i id="bar"></i></div>
+        <button type="button" id="play" aria-label="Play this part"></button></div></div>
+    </div>
+  </section>
+
+  <section class="orange" id="try">
+    <div class="wrap">
+      <h2>Where would it cut <em>yours?</em></h2>
+      <p class="lead">Paste a script or a story in English. At least 500 words is best, because a part is about two minutes long. Your text stays in this browser.</p>
+      <form id="form"><textarea id="text" rows="9" aria-label="Your text" placeholder="Paste your text here"></textarea>
+        <div class="row"><button type="submit">Find the cuts</button><button type="button" class="plain" id="fill">Use the ghost story</button><span id="msg" role="status"></span></div></form>
+      <ol class="mine" id="mine"></ol>
+    </div>
+  </section>
+
+  <section class="light how">
+    <div class="wrap">
+      <h2>What happens on <em>the laptop</em></h2>
+      <dl>
+        <div><dt>It listens</dt><dd>faster-whisper writes down every word with its time. English, Telugu or Hindi.</dd></div>
+        <div><dt>It cuts</dt><dd>It scores every sentence, then picks all cut points together, so one good cut never ruins the next part.</dd></div>
+        <div><dt>It writes</dt><dd>A small AI on the laptop writes titles and captions. FFmpeg makes the tall videos with subtitles.</dd></div>
+        <div><dt>It posts</dt><dd>Every channel has its own times. When the laptop sleeps, a small free server takes over.</dd></div>
+      </dl>
+      <p class="small">On this page the word times are estimated from normal reading speed, and the topic changes come from word statistics. On a real video the times come from the sound, and the laptop can also use an embedding model. The rules for the cuts are the same: a test compares this page with the Python code on every push.</p>
+      <p class="end"><a href="https://github.com/elijaharasavilli/autoreel-ai">See the code</a><span>Built by Elijah Arasavilli</span></p>
+    </div>
+  </section>
+</main>
+<script src="page/data.js"></script><script src="page/planner.js"></script><script src="page/scenes.js"></script><script src="page/page.js"></script>
+</body>
+</html>
