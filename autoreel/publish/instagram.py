@@ -12,10 +12,12 @@ import json
 import urllib.error
 import urllib.parse
 import urllib.request
+from pathlib import Path
 from typing import Any
 
 FACEBOOK_HOST = "graph.facebook.com"
 INSTAGRAM_HOST = "graph.instagram.com"
+UPLOAD_HOST = "rupload.facebook.com"
 TRANSIENT_CODES = {1, 2, 4, 17, 341, 9004, 2207001, 2207003, 2207020, 2207032}
 
 
@@ -149,6 +151,56 @@ class InstagramClient:
             "POST", f"{ig_id}/media", {"media_type": "STORIES", "video_url": video_url}
         )
         return str(result["id"])
+
+    # -- sending the file itself, without a public link
+    @property
+    def can_upload_files(self) -> bool:
+        """Meta takes files directly only for the Facebook (unified) login."""
+        return not self.uses_instagram_login
+
+    def create_upload(
+        self,
+        ig_id: str,
+        media_type: str,
+        caption: str | None = None,
+        share_to_feed: bool | None = None,
+        thumb_offset_ms: int | None = None,
+    ) -> str:
+        """A container that waits for the file itself (see upload_file)."""
+        feed = None if share_to_feed is None else ("true" if share_to_feed else "false")
+        result = self._call(
+            "POST",
+            f"{ig_id}/media",
+            {
+                "media_type": media_type,
+                "upload_type": "resumable",
+                "caption": caption,
+                "share_to_feed": feed,
+                "thumb_offset": thumb_offset_ms,
+            },
+        )
+        return str(result["id"])
+
+    def upload_file(self, container_id: str, path: Path, timeout: float = 900) -> None:
+        """Send a video file to a container made by create_upload."""
+        size = Path(path).stat().st_size
+        url = f"https://{UPLOAD_HOST}/ig-api-upload/{self.version}/{container_id}"
+        try:
+            with open(path, "rb") as body:
+                request = urllib.request.Request(url, data=body, method="POST")
+                request.add_header("Authorization", f"OAuth {self.token}")
+                request.add_header("offset", "0")
+                request.add_header("file_size", str(size))
+                request.add_header("Content-Length", str(size))
+                request.add_header("Content-Type", "application/octet-stream")
+                with urllib.request.urlopen(request, timeout=timeout) as response:
+                    result = json.load(response)
+        except urllib.error.HTTPError as exc:
+            raise self._error_from(exc) from exc
+        except (OSError, ValueError) as exc:
+            raise InstagramError(f"Network problem: {exc}", transient=True) from exc
+        if not result.get("success"):
+            raise InstagramError(f"Instagram did not take the file: {result}", transient=True)
 
     def comment(self, media_id: str, message: str) -> str:
         return str(self._call("POST", f"{media_id}/comments", {"message": message})["id"])

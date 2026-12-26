@@ -26,8 +26,9 @@ from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+from autoreel.publish.direct import NOTE, send_directly
 from autoreel.publish.instagram import InstagramClient, InstagramError, wait_until_ready
-from autoreel.publish.tunnel import public_urls_for
+from autoreel.publish.tunnel import TunnelError, public_urls_for
 from autoreel.publish.youtube import YouTubeClient, YouTubeError, video_url
 
 log = logging.getLogger("autoreel.relay")
@@ -306,9 +307,17 @@ class RelayServer:
         used, total = client.publishing_limit(ig_id)
         if used >= total:
             raise InstagramError(f"Daily Instagram limit reached ({used}/{total}).", transient=True)
-        container_id, story_container, story_note = self._upload_reel(
-            client, ig_id, job, files, config
-        )
+        job.pop("note", None)
+        try:
+            container_id, story_container, story_note = self._upload_reel(
+                client, ig_id, job, files, config
+            )
+        except TunnelError as exc:
+            container_id, story_container, story_note = send_directly(
+                client, ig_id, files[0], job.get("caption", ""), job.get("share_to_feed", True),
+                files[2], lambda container: self._wait_until_ready(client, container), exc,
+            )  # fmt: skip
+            job["container_id"], job["note"] = container_id, NOTE
         media_id = client.publish(ig_id, container_id)
         try:
             permalink = client.media_info(media_id).get("permalink")
@@ -344,11 +353,14 @@ class RelayServer:
             return
         if not config.get("also_story", True):
             story = None
-        self._start(job, state, tg, f"{tag}Publishing now: {job.get('title')} (takes 1-5 minutes)")
+        self._start(
+            job, state, tg, f"{tag}Publishing now: {job.get('title')} (usually 1-5 minutes)"
+        )
         try:
             story_note = self._post_to_instagram(job, state, account, [video, cover, story], config)
             extra = f"\nStory: {story_note}" if story_note else ""
             extra += f"\nComment: {job['comment']}" if job.get("comment") else ""
+            extra += f"\nNote: {job['note']}" if job.get("note") else ""
             tg.send(f"{tag}Posted: {job.get('title')}\n{job.get('permalink') or ''}{extra}")
         except Exception as exc:  # decide: try again later, or give up
             self._failed(

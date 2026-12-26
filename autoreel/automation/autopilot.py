@@ -254,7 +254,7 @@ class Autopilot:
                 continue
 
             def starting(title: str, tag: str = tag) -> None:
-                self.notify.send(f"{tag}Publishing now: {title} (takes 1-5 minutes)")
+                self.notify.send(f"{tag}Publishing now: {title} (usually 1-5 minutes)")
 
             for r in run_due(client, account.user_id, on_start=starting, account_key=account.key):
                 self._report(r, tag)
@@ -266,6 +266,8 @@ class Autopilot:
             story = f"\nStory: {r.story}" if r.story else ""
             if r.comment:
                 story += f"\nComment: {r.comment}"
+            if r.note:
+                story += f"\nNote: {r.note}"
             self.print(f"[POSTED] {tag}{r.title} {r.permalink or ''}{story}")
             self.notify.send(f"{tag}Posted: {r.title}\n{r.permalink or ''}{story}")
         elif r.status == "failed":

@@ -22,6 +22,7 @@ from autoreel.models import (
     SeriesComment,
     StoryPost,
 )
+from autoreel.publish.direct import NOTE, send_directly
 from autoreel.publish.instagram import InstagramError, wait_until_ready
 from autoreel.publish.tunnel import TunnelError, public_urls_for
 from autoreel.render.cover import make_cover
@@ -52,6 +53,7 @@ class PublishResult:
     permalink: str | None = None
     story: str | None = None  # "posted", or why the Story was not posted
     comment: str | None = None  # "Part N is out" comment on the previous part
+    note: str | None = None  # something you should know about how it was posted
 
 
 def prepare_story_video(path: Path) -> Path:
@@ -336,6 +338,7 @@ class _Upload:
     cover: Path | None = None
     story_file: Path | None = None
     story_note: str | None = None
+    note: str | None = None
 
 
 def _prepare_upload(post_id: str, job: _Claimed, title: str, client, ig_id: str, settings):
@@ -420,9 +423,17 @@ def publish_post(
         def wait(container_id):
             wait_until_ready(client, container_id, sleep, poll_seconds, max_wait)
 
-        container_id, story_container = _send_to_instagram(
-            post_id, client, ig_id, upload, url_provider, settings, wait
-        )
+        try:
+            container_id, story_container = _send_to_instagram(
+                post_id, client, ig_id, upload, url_provider, settings, wait
+            )
+        except TunnelError as exc:
+            container_id, story_container, upload.story_note = send_directly(
+                client, ig_id, upload.path, upload.caption, settings.publish_share_to_feed,
+                upload.story_file, wait, exc,
+            )  # fmt: skip
+            upload.note = NOTE
+            _update(post_id, container_id=container_id, caption=upload.caption)
         media_id = client.publish(ig_id, container_id)
         try:
             permalink = client.media_info(media_id).get("permalink")
@@ -434,7 +445,7 @@ def publish_post(
         if settings.publish_next_part_comment:
             comment_note = _comment_on_previous_part(client, post_id, job.clip_id)
         return PublishResult(
-            post_id, title, "published", "Posted!", permalink, story_note, comment_note
+            post_id, title, "published", "Posted!", permalink, story_note, comment_note, upload.note
         )
     except Exception as exc:  # decide: try again later, or give up
         return _after_error(post_id, title, exc, job.attempts, (InstagramError,))

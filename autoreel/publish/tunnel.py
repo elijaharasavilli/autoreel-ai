@@ -27,6 +27,10 @@ from pathlib import Path
 _TRYCLOUDFLARE = re.compile(r"https://[a-z0-9-]+\.trycloudflare\.com")
 _REGISTERED = re.compile(r"Registered tunnel connection", re.IGNORECASE)
 CHUNK = 1024 * 1024
+# Usually the link works after a few seconds. Since the middle of December 2026 Cloudflare
+# sometimes needs many minutes to publish a new name (cloudflared issue #1835). A slow link
+# is late, not broken, so keep the same one and wait. A new link would start from zero.
+LINK_WAIT_SECONDS = 15 * 60
 # Public DNS asked over https, by IP address, so this computer's own DNS cache is not used.
 # (If the computer asks for a new tunnel name too early, its DNS remembers "no such name"
 # for many minutes, and every check fails with "Name or service not known".)
@@ -189,6 +193,9 @@ class CloudflareTunnel:
         self.stop()
         raise TunnelError("Could not start the Cloudflare tunnel (check your internet).")
 
+    def running(self) -> bool:
+        return self.process is not None and self.process.poll() is None
+
     def stop(self) -> None:
         if self.process and self.process.poll() is None:
             self.process.terminate()
@@ -201,6 +208,7 @@ class CloudflareTunnel:
 
 def fresh_addresses(host: str, timeout: float = 10) -> list[str]:
     """IPv4 addresses of `host` from public DNS (not this computer's cache). [] if none yet."""
+    reached = False
     for template in FRESH_DNS:
         request = urllib.request.Request(
             template.format(host=host), headers={"Accept": "application/dns-json"}
@@ -210,7 +218,12 @@ def fresh_addresses(host: str, timeout: float = 10) -> list[str]:
                 data = json.loads(response.read().decode("utf-8"))
         except (urllib.error.URLError, TimeoutError, OSError, ValueError):
             continue  # this DNS service is not reachable: try the next one
-        return [a["data"] for a in data.get("Answer", []) if a.get("type") == 1 and a.get("data")]
+        reached = True
+        found = [a["data"] for a in data.get("Answer", []) if a.get("type") == 1 and a.get("data")]
+        if found:
+            return found  # else: ask the next one, this one may remember an old "no such name"
+    if reached:
+        return []
     raise OSError("public DNS is not reachable")
 
 
@@ -252,11 +265,18 @@ def check_once(url: str) -> int:
 
 
 def wait_until_reachable(
-    url: str, expected_size: int, timeout: float = 150, check: Callable[[str], int] | None = None
+    url: str,
+    expected_size: int,
+    timeout: float = LINK_WAIT_SECONDS,
+    check: Callable[[str], int] | None = None,
+    alive: Callable[[], bool] | None = None,
 ) -> None:
-    """New tunnel addresses need a few seconds before the internet can see them."""
+    """Wait until the internet can see a new tunnel address (seconds, sometimes minutes).
+
+    `alive` says if the tunnel program still runs: without it, waiting makes no sense."""
     check = check or check_once
-    deadline = time.monotonic() + timeout
+    started = time.monotonic()
+    deadline = started + timeout
     last_error = ""
     while time.monotonic() < deadline:
         try:
@@ -265,7 +285,9 @@ def wait_until_reachable(
             last_error = "wrong file size"
         except (OSError, http.client.HTTPException) as exc:  # URLError, SSLError, timeouts too
             last_error = str(exc)
-        time.sleep(3)
+        if alive and not alive():
+            raise TunnelError("The Cloudflare tunnel stopped by itself.")
+        time.sleep(3 if time.monotonic() - started < 60 else 10)
     raise TunnelError(f"The public link did not work in time ({last_error}).")
 
 
@@ -282,7 +304,7 @@ def public_urls_for(
         base = tunnel.start(f"http://127.0.0.1:{port}")
         urls = [base + server.url_path_for(f) for f in file_paths]
         for url, path in zip(urls, file_paths, strict=True):
-            wait_until_reachable(url, path.stat().st_size)
+            wait_until_reachable(url, path.stat().st_size, alive=tunnel.running)
         yield urls
     finally:
         tunnel.stop()
