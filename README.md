@@ -23,7 +23,7 @@ https://github.com/user-attachments/assets/1e7ddcbe-2a62-4688-a422-a4d5926e9bb6
 | Channels | 3 Instagram channels in 3 languages (English, Telugu, Hindi), each with its own posting times |
 | Hands on work per video | Send the file to the Telegram bot (or drop it in a folder) and approve the parts. In full mode, not even that |
 | Running cost | ₹0: local models (faster-whisper, Ollama) and a free cloud server |
-| Code | About 14,000 lines of Python, 292 automated tests, CI on Python 3.11 to 3.13 |
+| Code | About 14,000 lines of Python, 298 automated tests, CI on Python 3.11 to 3.13 |
 | Always posting | A small cloud server takes over while the laptop sleeps |
 
 ## Features
@@ -98,7 +98,7 @@ itself after 3 days.
 | AI and media | faster-whisper, suspense scoring + dynamic programming, Ollama local LLM with JSON schema output, FFmpeg + ASS subtitles, Pillow |
 | Integrations | Instagram Graph API (Reels, Stories, comments, insights), YouTube Data API, Telegram Bot API + MTProto (Telethon), Cloudflare tunnel |
 | Cloud | A relay server with only the standard library, on Linux (SSH, systemd) |
-| Quality | pytest (292 tests), ruff, GitHub Actions on Python 3.11, 3.12 and 3.13 |
+| Quality | pytest (298 tests), ruff, GitHub Actions on Python 3.11, 3.12 and 3.13 |
 
 ## Quick start (Windows)
 
