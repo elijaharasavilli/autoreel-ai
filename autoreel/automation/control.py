@@ -451,7 +451,7 @@ def _retry(settings: Settings) -> list[Reply]:
 
 
 def _stats(settings: Settings) -> list[Reply]:
-    from autoreel.automation.autopilot import stats_text
+    from autoreel.automation.bot_commands import stats_text
 
     return [Reply(stats_text(), [[HOME]])]
 

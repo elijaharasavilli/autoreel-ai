@@ -4,7 +4,7 @@
   const time = (t) => `${Math.floor(t / 60)}:${String(Math.floor(t % 60)).padStart(2, "0")}`;
   const esc = (s) => s.replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
   const REASON = [[/^open question/, "a question stays open"], [/^'(.+)'/, "it says “$1”"], [/^tension: (.+)/, "tense words: $1"], [/^pause (.+)s/, "a pause of $1 seconds"], [/^faster speech/, "faster speech"], [/^strong ending/, "a strong ending"]];
-  const why = (list) => { const t = list.map((r) => { const m = REASON.find(([x]) => x.test(r)); return m ? r.replace(m[0], m[1]) : r; }).join(", ").replace(/\bi\b/g, "I"); return t ? t[0].toUpperCase() + t.slice(1) + "." : "Nothing here makes you want more."; };
+  const why = (list) => { const t = list.map((r) => { const m = REASON.find(([x]) => x.test(r)); return m ? r.replace(m[0], m[1]) : r; }).join(", ").replace(/\bi\b/g, "I"); return t ? esc(t[0].toUpperCase() + t.slice(1)) + "." : "Nothing here makes you want more."; };
 
   /* which paragraph (and picture) a sentence belongs to: a pause over a second starts a new one */
   let p = 0;
@@ -13,7 +13,9 @@
   /* the strip on the light table: cut after the first part */
   const uniq = picture.filter((x, i) => x !== picture[i - 1]);
   const frames = (list) => list.map((x) => `<div class="f">${scene(x)}</div>`).join("");
+  // reporound: ok, scene() gives our own drawings, never a visitor's text
   $("#stripA").innerHTML = frames([...uniq.slice(0, 5).slice(-4)]);
+  // reporound: ok, scene() gives our own drawings, never a visitor's text
   $("#stripB").innerHTML = frames(uniq.slice(5, 11));
   if (!calm) addEventListener("scroll", () => { const y = Math.min(scrollY, 900); $("#stripA").style.translate = `${-y * 0.12}px 0`; $("#stripB").style.translate = `${y * 0.1}px ${y * 0.05}px`; }, { passive: true });
 
@@ -41,6 +43,7 @@
     mode = m;
     document.querySelectorAll("[data-mode]").forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.mode === m)));
     const parts = STORY[m], ends = parts.slice(0, -1).map(([, b]) => b);
+    // reporound: ok, every sentence and reason goes through esc()
     $("#ends").innerHTML = ends.map((b, i) => `<li${S[b].score < 0.2 ? ' class="flat"' : ""}><span>Part ${i + 1} ends with</span><q>${esc(S[b].text)}</q><small>${why(S[b].why)}</small></li>`).join("");
     const all = parts.map(([a, b]) => Math.round(S[b].end - S[a].start));
     $("#sum").textContent = `Parts of ${all.slice(0, -1).join(", ")} and ${all[all.length - 1]} seconds.` + (m === "clock" ? " The clock doesn't know the story, so it stops in the middle of a thought." : " Every part stays between one and a half and three minutes.");
@@ -55,15 +58,18 @@
   /* the phone */
   const parts = STORY.autoreel;
   let part = 0, playing = false, at = 0, last = 0, shown = "", line = "";
+  // reporound: ok, scene() gives our own drawings, never a visitor's text
   $("#parts").innerHTML = parts.map(([a, b], i) => `<button type="button" aria-pressed="${!i}">${scene(picture[b])}<span>Part ${i + 1}</span></button>`).join("");
   const cover = (big, small) => { $("#cover").innerHTML = `<strong>${big}</strong><span>${small}</span>`; $("#cover").classList.remove("gone"); };
   function frame(t) {
     const [a, b] = parts[part], i = Math.max(a, Math.min(b, S.findIndex((s, k) => k >= a && s.end >= t)));
     const s = S[i];
+    // reporound: ok, scene() gives our own drawings, never a visitor's text
     if (picture[i] !== shown) { shown = picture[i]; $("#pic").innerHTML = scene(shown); }
     /* three words at a time, the spoken one in yellow, like the subtitles AutoReel burns in */
     let w = s.words.findIndex((x) => x[2] >= t); if (w < 0) w = s.words.length - 1;
     const g = Math.floor(w / 3) * 3, html = s.words.slice(g, g + 3).map((x, k) => (g + k === w ? `<b>${esc(x[0])}</b>` : esc(x[0]))).join(" ");
+    // reporound: ok, every word goes through esc() two lines above
     if (html !== line) { line = html; $("#sub").innerHTML = html; }
     $("#bar").style.width = `${(100 * (t - S[a].start)) / (S[b].end - S[a].start)}%`;
   }
@@ -95,6 +101,7 @@
     if (n < 20) { $("#msg").textContent = "Paste a little more text first."; return; }
     const r = planStory(text), P = r.autoreel;
     $("#msg").textContent = P.length === 1 ? `${n} words fit in one part, so there is nothing to cut.` : `${n} words, about ${Math.round(r.sentences[r.sentences.length - 1].end / 60)} minutes, ${P.length} parts.`;
+    // reporound: ok, every sentence and reason goes through esc()
     $("#mine").innerHTML = P.slice(0, 30).map(([a, b], i) => { const s = r.sentences[b], sec = Math.round(s.end - r.sentences[a].start), final = i === P.length - 1; return `<li><span>Part ${i + 1}, ${time(sec)} long, ends with</span><q>${esc(s.text)}</q><small>${final ? "The end of your text." : why(s.why)}</small></li>`; }).join("");
   });
 })();

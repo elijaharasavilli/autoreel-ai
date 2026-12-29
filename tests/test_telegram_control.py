@@ -12,7 +12,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import pytest
 
-from autoreel.automation import control, upload
+from autoreel.automation import control, download
 from autoreel.automation.pipeline import (
     BEST_CLIPS_FOLDER,
     find_new_videos,
@@ -539,5 +539,5 @@ def test_style_chosen_on_telegram_wins(pilot, channels):
     tap(p, "go#7")
     p.downloader.run_one(load_state()["downloads"][0])
     saved = channels.inbox_dir / "hindi" / "Big Podcast.mp4"
-    assert upload.read_series_sidecar(saved) == "Big Podcast"
+    assert download.read_series_sidecar(saved) == "Big Podcast"
     assert wants_best_clips(saved, "hindi", channels)

@@ -130,7 +130,7 @@ def cmd_telegram_test(args: argparse.Namespace) -> int:
 
 
 def cmd_telegram_bigfiles(args: argparse.Namespace) -> int:
-    from autoreel.automation.upload import check_big_files
+    from autoreel.automation.download import check_big_files
 
     ok, message = check_big_files()
     print(("[OK] " if ok else "[PROBLEM] ") + message)

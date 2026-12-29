@@ -63,7 +63,7 @@ def inbox_folders(settings: Settings) -> list[tuple[Path, str]]:
 
 def wants_best_clips(path: Path, account_key: str, settings: Settings) -> bool:
     """Best clips or story parts? Your choice on Telegram, else the folder, else the channel."""
-    from autoreel.automation.upload import read_style_sidecar
+    from autoreel.automation.download import read_style_sidecar
     from autoreel.publish.account import get_account
 
     chosen = read_style_sidecar(path)
@@ -166,7 +166,7 @@ def choose_clips_to_approve(video_id: str, settings: Settings) -> list[str]:
 def _series_name_for(path: Path) -> tuple[str, bool]:
     """Series name typed on Telegram, else from the file name ('Sand Falling.mp4'),
     else a numbered placeholder."""
-    from autoreel.automation.upload import read_series_sidecar
+    from autoreel.automation.download import read_series_sidecar
 
     typed = read_series_sidecar(path)
     if typed:
@@ -204,7 +204,7 @@ def process_video_file(path: Path, settings: Settings | None = None, steps=None)
         if best_clips and not series_name.lower().endswith("best clips"):
             series_name = f"{series_name[:69]} Best Clips"  # never mixed up with the story parts
         stored = _move(path, settings.data_dir / "originals")  # original is kept, never deleted
-        from autoreel.automation.upload import series_sidecar
+        from autoreel.automation.download import series_sidecar
 
         series_sidecar(path).unlink(missing_ok=True)
         mode = ProcessingMode(settings.autopilot_clip_mode)

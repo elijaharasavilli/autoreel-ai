@@ -5,7 +5,7 @@ import time
 
 import pytest
 
-from autoreel.automation import upload
+from autoreel.automation import download, upload
 from autoreel.automation.autopilot import Autopilot
 from autoreel.automation.pipeline import _series_name_for, find_new_videos
 from autoreel.automation.state import load_state
@@ -67,7 +67,7 @@ def pilot(channels):
     bot = ChatBot()
     pilot = Autopilot(channels, printer=lambda m: None)
     pilot.notify = Notifier(bot, str(OWNER))
-    pilot.downloader = upload.Downloader(channels, bot, str(OWNER), printer=lambda m: None)
+    pilot.downloader = download.Downloader(channels, bot, str(OWNER), printer=lambda m: None)
     return pilot, bot
 
 
@@ -113,7 +113,7 @@ def test_whole_flow_lands_the_video_in_the_right_inbox(pilot, channels):
     assert p.downloader.run_one(job)
     saved = channels.inbox_dir / "hindi" / "love ki century.mp4"
     assert saved.read_bytes() == b"video bytes"
-    assert upload.read_series_sidecar(saved) == "love ki century"
+    assert download.read_series_sidecar(saved) == "love ki century"
     assert load_state()["downloads"] == [] and load_state()["drops"] == []
     assert "Saved love ki century in the hindi inbox" in bot.edits[-1]
     # Autopilot picks it up with the typed name (not the file name)
@@ -198,7 +198,7 @@ def test_big_video_uses_the_full_connection(pilot, channels, monkeypatch):
         on_progress(5, 10)
         on_progress(10, 10)
 
-    monkeypatch.setattr(upload, "download_big", fake_big)
+    monkeypatch.setattr(download, "download_big", fake_big)
     job = {"message_id": 9, "file_id": "F9", "suffix": ".mkv", "size": 1_900_000_000,
            "account": "telugu", "series": 'Bad: name?'}  # fmt: skip
     assert p.downloader.run_one(job)
@@ -223,9 +223,9 @@ def test_failed_download_says_so_and_forgets_the_job(pilot, channels):
 
 def test_names_never_overwrite_a_waiting_video(channels):
     job = {"account": "hindi", "series": "Same", "suffix": ".mp4"}
-    first = upload.target_path(job, channels)
+    first = download.target_path(job, channels)
     first.write_bytes(b"1")
-    assert upload.target_path(job, channels).name == "Same (2).mp4"
+    assert download.target_path(job, channels).name == "Same (2).mp4"
 
 
 def test_not_a_video_is_ignored():
@@ -272,7 +272,7 @@ def test_full_connection_download_is_wired_right(app_env, tmp_path, monkeypatch)
     get_settings.cache_clear()
     part = tmp_path / "x.part"
     seen = []
-    upload.download_big({"message_id": 5}, get_settings(), part, lambda d, t: seen.append(d))
+    download.download_big({"message_id": 5}, get_settings(), part, lambda d, t: seen.append(d))
     assert part.read_bytes() == b"movie" and seen == [1]
     assert calls[0] == ("init", 77, "hash", False)  # no update stream: the bot keeps its messages
     assert ("start", "123:abc") in calls and ("get", None, [5]) in calls
@@ -285,9 +285,9 @@ def test_empty_api_lines_in_env_are_fine(app_env, monkeypatch):
     from autoreel.config import get_settings
 
     get_settings.cache_clear()
-    assert not upload.big_files_ready(get_settings())
+    assert not download.big_files_ready(get_settings())
     monkeypatch.setenv("AUTOREEL_TELEGRAM_API_ID", "12a")
     monkeypatch.setenv("AUTOREEL_TELEGRAM_BOT_TOKEN", "1:x")
     get_settings.cache_clear()
-    ok, message = upload.check_big_files(get_settings())
+    ok, message = download.check_big_files(get_settings())
     assert not ok and "only digits" in message
