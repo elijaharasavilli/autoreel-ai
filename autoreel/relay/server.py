@@ -23,7 +23,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Callable
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 
 from autoreel.publish.direct import NOTE, send_directly
@@ -193,6 +193,9 @@ class RelayServer:
                     merged["message"] = "Cancelled from the laptop"
                 elif old and old.get("status") in ("failed", "cancelled"):
                     merged.update(status="pending", attempts=0, message="")
+                merged.pop("held_until", None)
+                if old and job.get("scheduled_at") not in (None, old.get("scheduled_at")):
+                    merged["next_try"] = None  # a new time from the laptop wins
                 merged["received_at"] = now_utc().isoformat()
                 state["jobs"][job_id] = merged
                 count += 1
@@ -213,12 +216,45 @@ class RelayServer:
             return f"Waiting for {previous.get('title') or 'the previous part'} to be posted first"
         return None
 
+    @staticmethod
+    def day_is_full(job: dict, state: dict, config: dict, now: datetime) -> int:
+        """The channel's daily limit if it is reached today, else 0."""
+        key = job.get("account", "")
+        limit = ((config.get("accounts") or {}).get(key) or {}).get("max_per_day") or 0
+        if not limit:
+            return 0
+        clock = timezone(timedelta(minutes=config.get("utc_offset_minutes", 0)))
+        times = [
+            j.get("published_at")
+            for j in state["jobs"].values()
+            if j.get("account") == key and j.get("status") == "published"
+        ] + ((config.get("laptop_posts") or {}).get(key) or [])
+        today = now.astimezone(clock).date()
+        count = sum(1 for t in map(_time, times) if t and t.astimezone(clock).date() == today)
+        return limit if count >= limit else 0
+
+    @staticmethod
+    def hold(job: dict, now: datetime, limit: int) -> None:
+        """Try again on the next day, at the same time of day."""
+        when = _time(job.get("scheduled_at")) or now
+        while when <= now:
+            when += timedelta(days=1)
+        job.update(
+            status="waiting",
+            held_until=when.isoformat(),
+            message=f"Waiting for the next day: the limit of {limit} a day is reached",
+        )
+
     def due_jobs(self, state: dict, now: datetime) -> list[tuple[str, dict]]:
         due = []
         for job_id, job in state["jobs"].items():
             if job.get("status") in FINISHED or job.get("status") == "publishing":
                 continue
-            when = _time(job.get("next_try")) or _time(job.get("scheduled_at"))
+            when = (
+                _time(job.get("held_until"))
+                or _time(job.get("next_try"))
+                or _time(job.get("scheduled_at"))
+            )
             if when and when <= now:
                 due.append((job_id, job))
         return sorted(due, key=lambda item: item[1].get("scheduled_at", ""))
@@ -468,7 +504,12 @@ class RelayServer:
             if reason:
                 job.update(status="waiting", message=reason)
                 continue
-            if config.get("paused"):
+            account = (config.get("accounts") or {}).get(job.get("account", "")) or {}
+            if config.get("paused") or account.get("paused"):
+                continue
+            limit = self.day_is_full(job, state, config, now)
+            if limit:
+                self.hold(job, now, limit)
                 continue
             tried.append(job_id)
             self.publish(job_id, job, state, config)

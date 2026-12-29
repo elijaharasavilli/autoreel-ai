@@ -16,8 +16,23 @@ Windows to keep running with the lid closed while plugged in.
 3. Open your new bot in Telegram and send `/start`.
 4. Run: `python -m autoreel.cli telegram-setup` -> you get a "connected" message on your phone.
 
-Commands: `/status`, `/queue`, `/stats`, `/report`, `/pause`, `/resume`, `/help`.
-The bot only answers your own chat.
+Send `/menu` for buttons:
+
+- **Approvals**: watch a quick preview of each part, then approve or reject. Approved parts get
+  free times by themselves.
+- **Channels and times**, for each channel: videos a day (1 to 4), videos a day from one story,
+  posting times, story parts or best clips, approval by you or by itself, pause.
+- **Waiting**: videos you sent that still need an answer. Remove old ones here.
+- **Queue**, **Failed** (try again), **Stats**, **Pause all**.
+
+A changed limit counts at once. Parts already in the queue keep their times until you tap
+**New times for waiting**.
+
+Commands: `/menu`, `/approvals`, `/settings`, `/waiting`, `/status`, `/queue`, `/stats`,
+`/report`, `/pause`, `/resume`, `/help`. The bot only answers your own chat.
+
+**At most 4 a day.** No channel posts more than `AUTOREEL_PUBLISH_HARD_MAX_PER_DAY` (4) Reels a
+day, also not with late parts or "post now". What does not fit moves to the next days.
 
 Send a video to the bot (as a File) to add it: it asks the channel and the series name
 (docs/TELEGRAM_UPLOAD.md). The bot also tells you when a part is 30+ minutes late, and why

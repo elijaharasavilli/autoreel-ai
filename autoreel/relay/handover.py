@@ -490,6 +490,7 @@ def server_config(settings: Settings) -> dict:
     from autoreel.automation.state import is_paused
     from autoreel.automation.telegram import saved_chat_id
     from autoreel.publish.account import list_accounts
+    from autoreel.publish.limits import laptop_posts
 
     accounts = list_accounts(settings)
     return {
@@ -497,6 +498,8 @@ def server_config(settings: Settings) -> dict:
         "api_version": settings.instagram_api_version,
         "also_story": settings.publish_also_story,
         "cloudflared": "cloudflared",
+        "utc_offset_minutes": int(datetime.now().astimezone().utcoffset().total_seconds() // 60),
+        "laptop_posts": laptop_posts(settings),
         "accounts": {
             a.key: {
                 "platform": a.platform,
@@ -505,6 +508,8 @@ def server_config(settings: Settings) -> dict:
                 "access_token": a.access_token,
                 "host": a.host,
                 "label": a.name,
+                "max_per_day": a.daily_max(settings),
+                "paused": a.is_paused,
             }
             for a in accounts
         },
@@ -525,7 +530,22 @@ def push_config(settings: Settings | None = None, transport=None) -> None:
         from autoreel.relay.transport import transport_from_settings
 
         transport = transport_from_settings(settings)
-    transport.put_text(json.dumps(server_config(settings), indent=1), "config.json", private=True)
+    config = server_config(settings)
+    transport.put_text(json.dumps(config, indent=1), "config.json", private=True)
+    from autoreel.automation.state import update_state
+
+    update_state(settings, relay_config=_hash(config))
+
+
+def push_config_if_changed(settings: Settings | None = None, transport=None) -> bool:
+    """Limits, paused channels and today's laptop posts reach the server by themselves."""
+    from autoreel.automation.state import load_state
+
+    settings = settings or get_settings()
+    if load_state(settings).get("relay_config") == _hash(server_config(settings)):
+        return False
+    push_config(settings, transport)
+    return True
 
 
 def relay_status_line(settings: Settings | None = None) -> str:

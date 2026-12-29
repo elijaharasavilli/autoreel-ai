@@ -76,7 +76,25 @@ class Account:
         return self.publish_times or settings.publish_times
 
     def daily_max(self, settings: Settings) -> int:
-        return self.max_per_day or settings.publish_max_per_day
+        wanted = self.max_per_day or settings.publish_max_per_day
+        return max(1, min(wanted, settings.publish_hard_max_per_day))
+
+    @property
+    def is_paused(self) -> bool:
+        """Only this channel is stopped (from Telegram); the others go on."""
+        return bool(self.extra.get("paused"))
+
+    @property
+    def style(self) -> str:
+        """What new videos become: "story" (Part 1, 2, 3) or "clips" (the best moments)."""
+        return "clips" if self.extra.get("style") == "clips" and not self.is_youtube else "story"
+
+    def approval(self, settings: Settings) -> str:
+        """'ask' = you approve every video first, 'auto' = parts are approved by themselves."""
+        chosen = self.extra.get("approval")
+        if chosen in ("ask", "auto"):
+            return chosen
+        return "auto" if settings.autopilot_mode == "full" else "ask"
 
     def series_daily_max(self, settings: Settings) -> int:
         return self.per_series_per_day or settings.publish_per_series_per_day
@@ -223,11 +241,20 @@ def _swap_videos(key_a: str, key_b: str) -> int:
 
 
 def _swap_inbox(key_a: str, key_b: str, settings: Settings) -> int:
+    """Files still waiting in the inbox folders (and best clips folders) of both accounts."""
+    from autoreel.automation.pipeline import BEST_CLIPS_FOLDER
+
+    moved = _swap_folders(settings.inbox_dir / key_a, settings.inbox_dir / key_b)
+    clips_a = settings.inbox_dir / key_a / BEST_CLIPS_FOLDER
+    clips_b = settings.inbox_dir / key_b / BEST_CLIPS_FOLDER
+    return moved + _swap_folders(clips_a, clips_b)
+
+
+def _swap_folders(folder_a, folder_b) -> int:
     """Files still waiting in the two inbox folders follow their real account too."""
     import shutil
 
-    folder_a, folder_b = settings.inbox_dir / key_a, settings.inbox_dir / key_b
-    swap = settings.inbox_dir / f".swap-{key_a}"
+    swap = folder_a.parent / f".swap-{folder_a.name}"
     for folder in (folder_a, folder_b, swap):
         folder.mkdir(parents=True, exist_ok=True)
     moved = 0

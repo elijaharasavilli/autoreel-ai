@@ -42,6 +42,10 @@ RENDER_AHEAD_EVERY = 600
 
 HELP = (
     "AutoReel commands:\n"
+    "/menu - buttons for everything\n"
+    "/approvals - watch and approve new parts\n"
+    "/settings - times, videos a day and pause for each channel\n"
+    "/waiting - videos waiting for your answer\n"
     "/status - is everything running?\n"
     "/queue - posts coming up\n"
     "/postnow - post the next part right now\n"
@@ -107,6 +111,9 @@ def status_text(settings: Settings) -> str:
         lines.append(f"Videos coming from Telegram: {len(downloads)}")
     from autoreel.relay.handover import relay_status_line
 
+    questions = len(load_state(settings).get("drops", []))
+    if questions:
+        lines.append(f"Videos waiting for your answer: {questions} (/waiting)")
     cloud = relay_status_line(settings)
     if cloud:
         lines.append(cloud)
@@ -236,6 +243,7 @@ class Autopilot:
         self.last_publish = 0.0
         self.last_inbox = 0.0
         self.last_render = 0.0
+        self.preview_lock = threading.Lock()  # one preview at a time
         self.downloader = None  # videos sent to the bot (started in run)
 
     # --------------------------------------------------------------- light jobs
@@ -270,6 +278,8 @@ class Autopilot:
                 story += f"\nNote: {r.note}"
             self.print(f"[POSTED] {tag}{r.title} {r.permalink or ''}{story}")
             self.notify.send(f"{tag}Posted: {r.title}\n{r.permalink or ''}{story}")
+        elif r.status == "held":
+            self._say_held(r, tag)
         elif r.status == "failed":
             self.print(f"[FAILED] {tag}{r.title}: {r.message}")
             self.notify.send(f"{tag}Could not post: {r.title}\n{r.message[:300]}")
@@ -279,6 +289,10 @@ class Autopilot:
                 f"{tag}Instagram could not process {r.title}. "
                 "AutoReel makes the video again and tries once more in about 15 minutes."
             )
+
+    def _say_held(self, r, tag: str) -> None:
+        self.print(f"[LIMIT] {tag}{r.message}")
+        self.notify.send(f"{tag}{r.message}")
 
     def _collect_stats(self, client, account, tag: str) -> None:
         try:
@@ -295,7 +309,11 @@ class Autopilot:
         from autoreel.publish.publisher import late_posts
 
         warned = set(load_state(self.settings).get("late_warned", []))
-        late = late_posts()
+        late = [
+            item
+            for item in late_posts()
+            if not getattr(account_for_post(item[0], self.settings), "is_paused", False)
+        ]
         new = [item for item in late if item[0] not in warned]
         for post_id, title, due, why in new[:5]:
             account = account_for_post(post_id, self.settings)
@@ -333,6 +351,8 @@ class Autopilot:
                 note = f"\n{r.story}" if r.story else ""
                 self.print(f"[POSTED] {tag}{r.title} {r.permalink or ''}{note}")
                 self.notify.send(f"{tag}Posted on YouTube: {r.title}\n{r.permalink or ''}{note}")
+            elif r.status == "held":
+                self._say_held(r, tag)
             elif r.status == "failed":
                 self.print(f"[FAILED] {tag}{r.title}: {r.message}")
                 self.notify.send(f"{tag}Could not post on YouTube: {r.title}\n{r.message[:300]}")
@@ -378,18 +398,69 @@ class Autopilot:
             else:
                 self.notify.send(reply.text)
 
+    def _show(self, replies, message_id: int | None) -> None:
+        """Menus change in place: the first card replaces the message you tapped."""
+        if replies and message_id is not None:
+            first = replies[0]
+            try:
+                self.notify.bot.edit_message(
+                    self.notify.chat_id, message_id, first.text, first.buttons
+                )
+                replies = replies[1:]
+            except TelegramError:
+                pass  # e.g. a preview video, which can't become a text: send a new message
+        self._reply(replies)
+
+    def _menu_tap(self, data: str, message_id: int | None) -> None:
+        from autoreel.automation import control
+
+        answer = control.on_button(data, self.settings)
+        self._show(answer.replies, message_id)
+        if answer.preview is not None:
+            threading.Thread(target=self.send_preview, args=answer.preview, daemon=True).start()
+
+    def send_preview(self, video_id: str, position: int) -> None:
+        from autoreel.automation import control
+        from autoreel.automation.preview import make_preview
+
+        if not self.preview_lock.acquire(blocking=False):
+            self.notify.send("One preview is still being made. Try again in a moment.")
+            return
+        path = None
+        try:
+            clips = control.waiting_clips(video_id)
+            if not clips:
+                self.notify.send("Nothing is waiting for your approval in this video.")
+                return
+            clip = clips[min(position, len(clips) - 1)]
+            text, buttons = control.preview_buttons(video_id, position)
+            path = make_preview(clip.id, self.settings)
+            self.notify.bot.send_video(self.notify.chat_id, path, text, buttons)
+        except Exception as exc:  # a preview problem never stops anything else
+            log.exception("Preview failed")
+            self.notify.send(f"Could not send the preview: {str(exc)[:300]}")
+        finally:
+            if path is not None:
+                path.unlink(missing_ok=True)
+            self.preview_lock.release()
+
     def handle_update(self, update: dict) -> None:
-        from autoreel.automation import upload
+        from autoreel.automation import control, upload
 
         callback = update.get("callback_query")
         if callback:
-            chat = ((callback.get("message") or {}).get("chat") or {}).get("id")
+            tapped = callback.get("message") or {}
+            chat = (tapped.get("chat") or {}).get("id")
             if str(chat) != str(self.notify.chat_id):
                 return  # ignore everyone except you
             try:
                 self.notify.bot.answer_callback(callback.get("id", ""))
             except TelegramError:
                 pass
+            if callback.get("data", "").startswith("m:"):
+                self._menu_tap(callback["data"], tapped.get("message_id"))
+                return
+            update_state(self.settings, asking=None)  # any tap ends "type the new times"
             replies, job = upload.on_button(callback.get("data", ""), self.settings)
             self._reply(replies)
             if job is not None and self.downloader is not None:
@@ -402,7 +473,11 @@ class Autopilot:
             self._reply(upload.on_video(message, self.settings))
             return
         text = message.get("text", "")
-        answer = upload.on_text(text, self.settings)
+        answer = control.on_text(text, self.settings)
+        if answer is None:
+            answer = upload.on_text(text, self.settings)
+        if answer is None:
+            answer = control.command(text, self.settings)
         if answer is not None:
             self._reply(answer)
             return
@@ -450,6 +525,7 @@ class Autopilot:
             status = "Done" if result.ok else "Problem"
             self.print(f"[INBOX] {status}: {name}: {result.message}")
             self.notify.send(f"{status}: {name}\n{result.message}")
+            self._offer_approval(result)
         for path in find_new_videos(self.settings):
             self.print(f"[INBOX] processing {path.name} (this can take a while)")
             self.notify.send(f"New video found: {path.name}. Processing started.")
@@ -457,7 +533,17 @@ class Autopilot:
             status = "Done" if result.ok else "Problem"
             self.print(f"[INBOX] {status}: {path.name}: {result.message}")
             self.notify.send(f"{status}: {path.name}\n{result.message}")
+            self._offer_approval(result)
         self.housekeeping()
+
+    def _offer_approval(self, result) -> None:
+        """New parts are ready: send the buttons to watch and approve them."""
+        from autoreel.automation import control
+
+        if not (result.ok and result.video_id and self.notify.enabled):
+            return
+        if control.waiting_clips(result.video_id):
+            self._reply([control.approval_card(result.video_id, self.settings)])
 
     def housekeeping(self) -> None:
         """Render parts due soon (every 10 min) and delete old posted clips (once a day)."""
@@ -494,12 +580,14 @@ class Autopilot:
     # --------------------------------------------------------------- cloud server
     def relay_round(self) -> None:
         """Send parts due soon to the cloud server and read back what it posted."""
-        from autoreel.relay.handover import handover, sync_results
+        from autoreel.relay.handover import handover, push_config_if_changed, sync_results
 
         synced = sync_results(self.settings)
         for title in synced.published:
             self.print(f"[CLOUD] posted by the server: {title}")
         sent = handover(self.settings)
+        # Limits and paused channels go last, so new times are on the server before a resume.
+        push_config_if_changed(self.settings)
         if sent.sent or sent.updated or sent.cancelled:
             self.print(
                 f"[CLOUD] sent {len(sent.sent)}, updated {len(sent.updated)}, "
@@ -537,6 +625,12 @@ class Autopilot:
                 self.settings, self.notify.bot, self.notify.chat_id, self.print
             )
             self.downloader.start()
+            from autoreel.automation.control import COMMANDS as MENU
+
+            try:
+                self.notify.bot.set_commands(MENU)
+            except TelegramError as exc:
+                log.warning("Could not set the Telegram menu: %s", exc)
         from autoreel.relay.handover import relay_enabled
 
         if relay_enabled(self.settings):

@@ -17,7 +17,10 @@ The laptop must be on (Autopilot running), like for everything else.
    `data\inbox\<channel>\<Series name>.mp4`, and Autopilot carries on as usual:
    "New video found…", "Done…", "Posted…".
 
-- Several videos at once: the bot asks about them one after the other.
+- Several videos at once: the bot asks about them one after the other, and shows the open
+  question again with each new video. `/waiting` lists them all and can remove old ones.
+- If the same file is already in AutoReel (you also copied it to the laptop), the bot says so.
+- On the last card you can choose **Story parts** or **Best clips** for this video.
 - **✖ Cancel** at any step forgets that video. Commands like `/status` still work meanwhile.
 - Only your own chat is listened to.
 

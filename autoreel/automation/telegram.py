@@ -9,6 +9,8 @@ import logging
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
+from pathlib import Path
 from typing import Any
 
 from autoreel.config import Settings, get_settings
@@ -35,6 +37,8 @@ class TelegramBot:
                 f"{self.base}/{method}", data=data, timeout=timeout or self.timeout
             ) as response:
                 result = json.load(response)
+        except urllib.error.HTTPError as exc:  # Telegram answered, and says what is wrong
+            raise TelegramError(f"Telegram refused it: {exc} ({_reason(exc)})") from exc
         except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
             raise TelegramError(f"Telegram not reachable: {exc}") from exc
         if not result.get("ok"):
@@ -76,6 +80,46 @@ class TelegramBot:
             if "not modified" not in str(exc).lower():
                 raise
 
+    def send_video(
+        self,
+        chat_id: str | int,
+        path: Path,
+        caption: str = "",
+        buttons: list[list[tuple[str, str]]] | None = None,
+    ) -> None:
+        """Send a small video file (a bot can send up to 50 MB)."""
+        fields = {"chat_id": str(chat_id), "caption": caption[:1000], "supports_streaming": "true"}
+        if buttons:
+            fields["reply_markup"] = _keyboard(buttons)
+        line = uuid.uuid4().hex
+        body = b""
+        for name, value in fields.items():
+            body += (
+                f'--{line}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n{value}\r\n'
+            ).encode()
+        body += (
+            f'--{line}\r\nContent-Disposition: form-data; name="video"; filename="preview.mp4"'
+            "\r\nContent-Type: video/mp4\r\n\r\n"
+        ).encode()
+        body += Path(path).read_bytes() + f"\r\n--{line}--\r\n".encode()
+        request = urllib.request.Request(
+            f"{self.base}/sendVideo",
+            data=body,
+            headers={"Content-Type": f"multipart/form-data; boundary={line}"},
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=300) as response:
+                result = json.load(response)
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+            raise TelegramError(f"Could not send the video: {exc}") from exc
+        if not result.get("ok"):
+            raise TelegramError(result.get("description", "Telegram error"))
+
+    def set_commands(self, commands: list[tuple[str, str]]) -> None:
+        """The list Telegram shows when you tap the menu button or type /."""
+        listed = [{"command": name, "description": text} for name, text in commands]
+        self._call("setMyCommands", {"commands": json.dumps(listed)})
+
     def answer_callback(self, callback_id: str, text: str = "") -> None:
         self._call("answerCallbackQuery", {"callback_query_id": callback_id, "text": text[:190]})
 
@@ -116,6 +160,13 @@ class TelegramBot:
         if offset is not None:
             params["offset"] = offset
         return self._call("getUpdates", params, timeout=wait + 10)
+
+
+def _reason(exc: urllib.error.HTTPError) -> str:
+    try:
+        return json.loads(exc.read().decode("utf-8")).get("description", "no reason given")
+    except (ValueError, OSError, AttributeError):
+        return "no reason given"
 
 
 def _keyboard(buttons: list[list[tuple[str, str]]]) -> str:

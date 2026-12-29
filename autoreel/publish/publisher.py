@@ -551,6 +551,30 @@ def recover_stale(now: datetime | None = None) -> int:
     return count
 
 
+def channel_paused(account_key: str | None) -> bool:
+    from autoreel.publish.account import get_account
+
+    account = get_account(account_key) if account_key else None
+    return bool(account and account.is_paused)
+
+
+def hold_if_full(account_key: str | None) -> PublishResult | None:
+    """The channel reached its limit for today: move what is left to the next days."""
+    if not account_key:
+        return None
+    from autoreel.publish.limits import daily_limit, move_to_tomorrow, room_today
+
+    if room_today(account_key) > 0:
+        return None
+    moved = move_to_tomorrow(account_key)
+    limit = daily_limit(account_key)
+    text = f"The limit of {limit} a day is reached. {len(moved)} waiting part(s) got new times"
+    if moved:
+        title, when = moved[0]
+        text += f", the next one is {title} on {when:%a %d %b %H:%M}"
+    return PublishResult("", "Daily limit", "held", text + ".")
+
+
 def run_due(
     client,
     ig_id: str,
@@ -561,8 +585,14 @@ def run_due(
 ) -> list[PublishResult]:
     """Publish every post whose time has come (of one account, if given), one at a time."""
     recover_stale()
+    if channel_paused(account_key):
+        return []
     results = []
     for pid in due_posts(account_key=account_key):
+        held = hold_if_full(account_key)
+        if held:
+            results.append(held)
+            break
         reason = waiting_for_part(pid)
         if reason:  # keep it in the queue; it goes out right after the earlier part
             _update(pid, last_error=reason)

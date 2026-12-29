@@ -236,6 +236,8 @@ def test_original_shape_is_kept_and_only_shrunk_when_huge(size, expected):
 def test_laptop_uploads_parts_in_order_with_previous_part_links(channel):
     fake = FakeYouTube()
     account = channel["account"]
+    account.max_per_day = 4
+    save_account(account)
     results = run_due_youtube(fake, account, settings=channel["settings"])
     assert [r.status for r in results] == ["published"] * len(channel["posts"])
     first, second = fake.uploads[0], fake.uploads[1]
@@ -287,6 +289,8 @@ def test_cloud_server_uploads_to_youtube_and_laptop_syncs(channel, tmp_path, mon
 
     server_dir = tmp_path / "server"
     transport = LocalTransport(server_dir)
+    channel["account"].max_per_day = 4
+    save_account(channel["account"])
     push_config(settings, transport)
     config = (server_dir / "config.json").read_text()
     assert '"platform": "youtube"' in config and '"client_id": "cid"' in config

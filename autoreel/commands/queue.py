@@ -78,9 +78,13 @@ def cmd_publish_now(args: argparse.Namespace) -> int:
 
     try:
         from autoreel.publish.account import account_for_post
+        from autoreel.publish.limits import posted_today
 
-        reschedule_post(args.post_id, datetime.now().astimezone())
         target = account_for_post(args.post_id)
+        if target is not None and posted_today(target.key) >= target.daily_max(get_settings()):
+            print(f"[ERROR] {target.name} already posted its limit for today. Next one: tomorrow.")
+            return 1
+        reschedule_post(args.post_id, datetime.now().astimezone())
         if target is not None and target.is_youtube:
             from autoreel.publish.account import youtube_client
             from autoreel.publish.youtube_publisher import publish_youtube_post

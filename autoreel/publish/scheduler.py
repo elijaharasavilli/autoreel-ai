@@ -100,7 +100,7 @@ def account_limits(video_id: str, settings: Settings) -> tuple[str, list[time], 
         return (
             "",
             parse_times(settings.publish_times),
-            settings.publish_max_per_day,
+            min(settings.publish_max_per_day, settings.publish_hard_max_per_day),
             settings.publish_per_series_per_day,
         )
     return (
@@ -333,6 +333,20 @@ def _simple(text: str) -> str:
     return "".join(ch for ch in text.lower() if ch.isalnum())
 
 
+def _day_is_full(video_id: str) -> str | None:
+    """Why this video's channel can't post any more today, or None."""
+    from autoreel.publish.account import account_for_video
+    from autoreel.publish.limits import posted_today
+
+    account = account_for_video(video_id)
+    if account is None:
+        return None
+    limit = account.daily_max(get_settings())
+    if posted_today(account.key) < limit:
+        return None
+    return f"{account.name} already posted {limit} today, which is its limit. Next one: tomorrow."
+
+
 def post_next_now(name: str = "") -> tuple[ScheduledPost | None, str]:
     """Move the next waiting part (of the named series, if given) to 'now'.
 
@@ -358,6 +372,9 @@ def post_next_now(name: str = "") -> tuple[ScheduledPost | None, str]:
         now = datetime.now(UTC)
         if as_utc(post.scheduled_at) <= now:
             return post, f"{post.title} is already due and will post within a minute."
+        full = _day_is_full(post.video_id)
+        if full:
+            return None, full
         post.scheduled_at = now
         post.last_error = f"Posted early on request (was {planned:%a %d %b %H:%M})"
         session.flush()
@@ -369,7 +386,9 @@ def post_next_now(name: str = "") -> tuple[ScheduledPost | None, str]:
     )
 
 
-def _waiting_parts(only_account: str | None = None, exclude: set | None = None) -> list:
+def _waiting_parts(
+    only_account: str | None = None, exclude: set | None = None, include_failed: bool = True
+) -> list:
     """Every waiting part as (series root video, part number, post id).
 
     Videos of one series share the root, so they stay together and in order.
@@ -377,12 +396,9 @@ def _waiting_parts(only_account: str | None = None, exclude: set | None = None) 
     from autoreel.publish.account import account_key_for_video
 
     found = []
+    wanted = [PostStatus.SCHEDULED] + ([PostStatus.FAILED] if include_failed else [])
     with session_scope() as session:
-        waiting = (
-            session.query(ScheduledPost)
-            .filter(ScheduledPost.status.in_([PostStatus.SCHEDULED, PostStatus.FAILED]))
-            .all()
-        )
+        waiting = session.query(ScheduledPost).filter(ScheduledPost.status.in_(wanted)).all()
         for post in waiting:
             if only_account is not None and account_key_for_video(post.video_id) != only_account:
                 continue
@@ -414,12 +430,37 @@ def _set_time(session, post_id: str, when: datetime) -> ScheduledPost:
     return post
 
 
+def _used_times(settings: Settings, exclude: set | None) -> tuple[dict, dict]:
+    """Times already used: ({account: [times]}, {series root: [times]}).
+
+    These are posts that are out, and the ones in `exclude` (they keep their time).
+    """
+    from autoreel.publish.account import account_key_for_video
+
+    recent = local_now() - timedelta(days=2)
+    with session_scope() as session:
+        used = [
+            (p.video_id, as_utc(p.published_at or p.scheduled_at))
+            for p in session.query(ScheduledPost).filter(ScheduledPost.status.in_(ACTIVE)).all()
+            if p.status != PostStatus.SCHEDULED or p.id in (exclude or ())
+        ]
+    by_account: dict[str, list[datetime]] = {}
+    by_series: dict[str, list[datetime]] = {}
+    for video_id, when in used:
+        if when < recent:
+            continue
+        by_account.setdefault(account_key_for_video(video_id, settings), []).append(when)
+        by_series.setdefault(series_chain(video_id)[0], []).append(when)
+    return by_account, by_series
+
+
 def rearrange_waiting(
     start_day: date | None = None,
     settings: Settings | None = None,
     start_at: datetime | None = None,
     only_account: str | None = None,
     exclude: set[str] | None = None,
+    include_failed: bool = True,
 ):
     """Give every waiting part fresh times from `start_day` (default: tomorrow).
 
@@ -438,16 +479,16 @@ def rearrange_waiting(
     if start_at is not None:
         start = start_at.astimezone(tz)
     by_video: dict[str, list[tuple[int, str]]] = {}
-    for root, part, post_id in _waiting_parts(only_account, exclude):
+    for root, part, post_id in _waiting_parts(only_account, exclude, include_failed):
         by_video.setdefault(root, []).append((part, post_id))
     videos = sorted(by_video, key=_oldest_first(_series_order()))
 
-    taken: dict[str, list[datetime]] = {}  # per Instagram account
+    taken, own_used = _used_times(settings, exclude)  # what is posted already counts too
     plan: list[tuple[str, datetime]] = []
     for video_id in videos:
         key, _times, daily_max, _ = account_limits(video_id, settings)
         times, own_max = series_times(video_id, settings)
-        own: list[datetime] = []
+        own = own_used.setdefault(video_id, [])
         account_taken = taken.setdefault(key, [])
         slots = free_slots(start, times, daily_max, account_taken, own, own_max)
         for _, post_id in sorted(by_video[video_id]):

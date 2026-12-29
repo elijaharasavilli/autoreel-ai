@@ -19,6 +19,7 @@ import queue
 import re
 import threading
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 
 from autoreel.automation.state import load_state, update_state
@@ -30,7 +31,7 @@ log = logging.getLogger(__name__)
 BOT_API_LIMIT = 20 * 1000 * 1000  # the normal bot connection downloads at most 20 MB
 TELEGRAM_LIMIT = 2000 * 1024 * 1024  # biggest file a normal Telegram user can send
 SERIES_SUFFIX = ".series"  # "<video>.mp4.series" next to the video holds its series name
-CANCEL = ("✖ Cancel", "dc")
+STYLES = {"story": "Story parts (Part 1, 2, 3...)", "clips": "Best clips (the best short moments)"}
 BAD_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 
 
@@ -61,8 +62,20 @@ def read_series_sidecar(video: Path) -> str | None:
     sidecar = series_sidecar(video)
     if not sidecar.is_file():
         return None
-    name = " ".join(sidecar.read_text(encoding="utf-8").split())[:80]
+    first = sidecar.read_text(encoding="utf-8").strip().splitlines()[:1]
+    name = " ".join("".join(first).split())[:80]
     return name or None
+
+
+def read_style_sidecar(video: Path) -> str | None:
+    """'story' or 'clips', if it was chosen on Telegram."""
+    sidecar = series_sidecar(video)
+    if not sidecar.is_file():
+        return None
+    for line in sidecar.read_text(encoding="utf-8").splitlines()[1:]:
+        if line.startswith("style=") and line[6:].strip() in STYLES:
+            return line[6:].strip()
+    return None
 
 
 # ------------------------------------------------------------------ the conversation
@@ -103,6 +116,49 @@ def _accounts(settings: Settings):
     return list_accounts(settings)
 
 
+def _tag(drop: dict, data: str) -> str:
+    """Buttons remember their video, so an old button never acts on another one."""
+    return f"{data}#{drop.get('message_id')}"
+
+
+def _cancel(drop: dict) -> tuple[str, str]:
+    return ("✖ Cancel", _tag(drop, "dc"))
+
+
+def drop_name(drop: dict) -> str:
+    name = drop.get("series") or drop.get("file_name") or "Video without a name"
+    return f"{name} ({size_text(drop['size'])})"
+
+
+def already_added(drop: dict, settings: Settings) -> str | None:
+    """Name of a video with exactly the same size that is already in AutoReel or its inbox
+    (for example, you also copied the file into the laptop folder)."""
+    from autoreel.database import session_scope
+    from autoreel.models import Series, Video
+
+    size = drop.get("size") or 0
+    if not size:
+        return None
+    with session_scope() as session:
+        video = session.query(Video).filter_by(file_size_bytes=size).first()
+        if video is not None:
+            series = session.query(Series).filter_by(video_id=video.id).first()
+            return series.name if series else video.original_filename
+    if settings.inbox_dir.exists():
+        for path in settings.inbox_dir.rglob("*"):
+            if path.suffix.lower() in SUPPORTED_EXTENSIONS and path.is_file():
+                if path.stat().st_size == size:
+                    return path.name
+    return None
+
+
+def _same_file_note(drop: dict, settings: Settings) -> str:
+    same = already_added(drop, settings)
+    if not same:
+        return ""
+    return f"\n\n⚠ This looks like a file you already added: {same}. If it is, tap Cancel."
+
+
 def _channel_question(drop: dict, settings: Settings) -> Reply:
     from autoreel.publish.account import LANGUAGES
 
@@ -113,11 +169,12 @@ def _channel_question(drop: dict, settings: Settings) -> Reply:
     for account in accounts:
         language = LANGUAGES.get(account.language, account.language)
         label = f"{account.name} ({language}{', YouTube' if account.is_youtube else ''})"
-        rows.append([(label, f"ch:{account.key}")])
+        rows.append([(label, _tag(drop, f"ch:{account.key}"))])
     name = f" {drop['file_name']}" if drop["file_name"] else ""
     return Reply(
-        f"Got your video{name} ({size_text(drop['size'])}).\nWhich channel is it for?",
-        [*rows, [CANCEL]],
+        f"Got your video{name} ({size_text(drop['size'])}).\nWhich channel is it for?"
+        + _same_file_note(drop, settings),
+        [*rows, [_cancel(drop)]],
     )
 
 
@@ -129,12 +186,13 @@ def _name_question(drop: dict, settings: Settings) -> Reply:
     if from_file and from_file.lower() not in {n.lower() for n in names}:
         names.append(from_file)
     drop["suggestions"] = names[:5]
-    rows = [[(n[:40], f"nm:{i}")] for i, n in enumerate(drop["suggestions"])]
+    rows = [[(n[:40], _tag(drop, f"nm:{i}"))] for i, n in enumerate(drop["suggestions"])]
     return Reply(
+        f"Video: {drop_name(drop)}\n"
         "What is the series name?\n"
         "Tap a series to add the next part of it, or type a new name (for example: "
         "Love Ki Century).",
-        [*rows, [CANCEL]],
+        [*rows, [_cancel(drop)]],
     )
 
 
@@ -144,20 +202,32 @@ def _confirm_card(drop: dict, settings: Settings) -> Reply:
 
     account = get_account(drop["account"], settings)
     language = LANGUAGES.get(account.language, account.language) if account else ""
+    style = drop.get("style") or (account.style if account else "story")
     done = parts_so_far(drop["series"], drop["account"])
     series_line = (
-        f"{drop['series']}: goes on after Part {done} (next part: Part {done + 1})"
+        drop["series"]
+        if style == "clips"
+        else f"{drop['series']}: goes on after Part {done} (next part: Part {done + 1})"
         if done
         else f"{drop['series']}: a new series, starting at Part 1"
     )
     handle = f" (@{account.username})" if account and account.username else ""
+    rows = [[("✅ Start", _tag(drop, "go")), _cancel(drop)]]
+    if account is None or not account.is_youtube:
+        rows.append(
+            [
+                (("● " if style == "story" else "") + "Story parts", _tag(drop, "st:story")),
+                (("● " if style == "clips" else "") + "Best clips", _tag(drop, "st:clips")),
+            ]
+        )
     return Reply(
         "Please check:\n"
         f"Channel: {account.name if account else drop['account']}{handle}, {language}\n"
         f"Series: {series_line}\n"
+        f"Style: {STYLES[style]}\n"
         f"Video: {size_text(drop['size'])}\n\n"
         "Start the download?",
-        [[("✅ Start", "go"), CANCEL]],
+        rows,
     )
 
 
@@ -183,7 +253,8 @@ def on_video(message: dict, settings: Settings | None = None) -> list[Reply]:
         return [Reply(f"This video is {size_text(video['size'])}; Telegram allows up to 2 GB.")]
     drops = _drops(settings)
     accounts = _accounts(settings)
-    video["step"] = "account"
+    update_state(settings, asking=None)  # a new video ends any half-typed setting
+    video["step"], video["at"] = "account", datetime.now(UTC).isoformat()
     if len(accounts) == 1:  # only one channel: no need to ask
         video["account"], video["step"] = accounts[0].key, "name"
     drops.append(video)
@@ -191,7 +262,14 @@ def on_video(message: dict, settings: Settings | None = None) -> list[Reply]:
         replies = _ask_next(drops, settings)
     else:
         waiting = len(drops) - 1
-        replies = [Reply(f"Got it. I'll ask about this one after the {waiting} before it.")]
+        replies = [
+            Reply(
+                f"Got it. I'll ask about this one after the {waiting} before it.\n"
+                "/waiting shows them all, and you can remove old ones there.\n"
+                "The first one is still waiting for your answer:"
+            ),
+            *_ask_next(drops, settings),
+        ]
     _save_drops(settings, drops)  # (asking also stores the name suggestions)
     return replies
 
@@ -216,7 +294,20 @@ def on_button(data: str, settings: Settings | None = None) -> tuple[list[Reply],
     drops = _drops(settings)
     if not drops:
         return [Reply("That question has expired. Send the video again.")], None
+    data, _, wanted = data.partition("#")
+    if wanted:  # the button's own video comes first now, even if it was further back
+        index = next((i for i, d in enumerate(drops) if str(d.get("message_id")) == wanted), None)
+        if index is None:
+            return [
+                Reply("That video is already done or cancelled. This one is waiting:"),
+                *_ask_next(drops, settings),
+            ], None
+        drops.insert(0, drops.pop(index))
     drop = drops[0]
+    if data.startswith("st:") and data[3:] in STYLES and drop.get("step") == "confirm":
+        drop["style"] = data[3:]
+        _save_drops(settings, drops)
+        return [_confirm_card(drop, settings)], None
     if data == "dc":
         drops.pop(0)
         replies = [Reply("OK, cancelled. Nothing was downloaded."), *_ask_next(drops, settings)]
@@ -242,7 +333,7 @@ def on_button(data: str, settings: Settings | None = None) -> tuple[list[Reply],
     if data == "go" and drop.get("step") == "confirm":
         drops.pop(0)
         job = {k: drop[k] for k in ("message_id", "file_id", "suffix", "size", "account")}
-        job["series"] = drop["series"]
+        job["series"], job["style"] = drop["series"], drop.get("style", "")
         jobs = list(load_state(settings).get("downloads", []))
         jobs.append(job)
         update_state(settings, downloads=jobs)
@@ -259,7 +350,56 @@ def on_button(data: str, settings: Settings | None = None) -> tuple[list[Reply],
         replies = [start, *_ask_next(drops, settings)]
         _save_drops(settings, drops)
         return replies, job
-    return [Reply("Please answer the last question (or tap Cancel).")], None
+    replies = _ask_next(drops, settings)  # an old button: ask the open question again
+    _save_drops(settings, drops)
+    return replies, None
+
+
+# ------------------------------------------------------------------ videos in line
+def waiting_card(settings: Settings | None = None) -> Reply:
+    """/waiting: every video that still needs your answer, with buttons."""
+    settings = settings or get_settings()
+    drops = _drops(settings)
+    downloads = load_state(settings).get("downloads", [])
+    lines, rows = [], []
+    if downloads:
+        lines.append("Downloading: " + ", ".join(j["series"] for j in downloads))
+    if not drops:
+        lines.append("No video is waiting for an answer.")
+        return Reply("\n".join(lines), [[("◀ Menu", "m:home")]])
+    lines.append(f"{len(drops)} video(s) waiting for your answer:")
+    for number, drop in enumerate(drops[:20], 1):
+        sent = drop.get("at")
+        when = f", sent {datetime.fromisoformat(sent).astimezone():%d %b %H:%M}" if sent else ""
+        same = already_added(drop, settings)
+        note = f"\n   ⚠ same size as {same}, already added" if same else ""
+        lines.append(f"{number}. {drop_name(drop)}{when}{note}")
+        rows.append(
+            [
+                (f"Answer {number}", f"m:wq:{drop.get('message_id')}"),
+                (f"✖ Remove {number}", f"m:wx:{drop.get('message_id')}"),
+            ]
+        )
+    rows.append([("Remove all", "m:wall"), ("◀ Menu", "m:home")])
+    return Reply("\n".join(lines), rows)
+
+
+def answer_now(message_id: str, settings: Settings) -> list[Reply]:
+    """Ask about this video first."""
+    drops = _drops(settings)
+    index = next((i for i, d in enumerate(drops) if str(d.get("message_id")) == message_id), None)
+    if index is None:
+        return [waiting_card(settings)]
+    drops.insert(0, drops.pop(index))
+    replies = _ask_next(drops, settings)
+    _save_drops(settings, drops)
+    return replies
+
+
+def remove_waiting(message_id: str | None, settings: Settings) -> None:
+    """Forget one waiting video, or all of them (None). Nothing on disk is touched."""
+    keep = [d for d in _drops(settings) if message_id and str(d.get("message_id")) != message_id]
+    _save_drops(settings, keep)
 
 
 # ------------------------------------------------------------------ downloading
@@ -323,7 +463,8 @@ def download_big(job: dict, settings: Settings, part: Path, on_progress) -> None
 def finish_download(job: dict, part: Path, settings: Settings) -> Path:
     """Put the finished file into the channel's inbox, with its series name beside it."""
     target = target_path(job, settings)
-    series_sidecar(target).write_text(job["series"], encoding="utf-8")
+    style = f"\nstyle={job['style']}" if job.get("style") else ""
+    series_sidecar(target).write_text(job["series"] + style, encoding="utf-8")
     part.replace(target)  # the inbox only ever sees complete files
     return target
 

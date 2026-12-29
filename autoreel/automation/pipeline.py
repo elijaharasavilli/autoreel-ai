@@ -18,7 +18,8 @@ from autoreel.ingest import ingest_video
 from autoreel.media.locks import VideoBusyError, lock_owner
 from autoreel.media.probe import SUPPORTED_EXTENSIONS
 from autoreel.media.video_options import detect_and_save
-from autoreel.models import Clip, ClipStatus, ProcessingMode, Series
+from autoreel.models import Clip, ClipStatus, Job, ProcessingMode, Series
+from autoreel.planning.schema import DurationRules
 from autoreel.planning.service import latest_plan_clips, plan_clips
 from autoreel.publish.scheduler import ScheduleError, schedule_clips
 from autoreel.series.service import get_series, name_from_filename, set_series
@@ -27,6 +28,7 @@ from autoreel.transcription.service import transcribe_video
 log = logging.getLogger(__name__)
 
 STABLE_SECONDS = 30  # a file must stop growing for this long (still copying otherwise)
+BEST_CLIPS_FOLDER = "best clips"  # data/inbox/<channel>/best clips: only the best moments
 BLOCKING_FLAGS = {"starts_mid_thought", "ends_mid_thought", "low_confidence", "over_platform_limit"}
 
 
@@ -52,7 +54,60 @@ def inbox_folders(settings: Settings) -> list[tuple[Path, str]]:
         folder = settings.inbox_dir / account.key
         folder.mkdir(parents=True, exist_ok=True)
         folders.append((folder, account.key))
+        if not account.is_youtube:
+            clips = folder / BEST_CLIPS_FOLDER
+            clips.mkdir(parents=True, exist_ok=True)
+            folders.append((clips, account.key))
     return folders
+
+
+def wants_best_clips(path: Path, account_key: str, settings: Settings) -> bool:
+    """Best clips or story parts? Your choice on Telegram, else the folder, else the channel."""
+    from autoreel.automation.upload import read_style_sidecar
+    from autoreel.publish.account import get_account
+
+    chosen = read_style_sidecar(path)
+    if chosen:
+        return chosen == "clips"
+    if path.parent.name == BEST_CLIPS_FOLDER:
+        return True
+    account = get_account(account_key, settings) if account_key else None
+    return bool(account and account.style == "clips")
+
+
+def best_clip_rules(settings: Settings) -> DurationRules:
+    low, high = settings.best_clip_min_seconds, settings.best_clip_max_seconds
+    preferred = min(max(settings.best_clip_preferred_seconds, low), high)
+    return DurationRules(
+        min_seconds=low, preferred_seconds=preferred, max_seconds=high, hard_max_seconds=high
+    )
+
+
+def video_mode(video_id: str, settings: Settings) -> ProcessingMode:
+    """Best clips if the video was added that way, else the usual mode from .env."""
+    with session_scope() as session:
+        job = (
+            session.query(Job).filter_by(video_id=video_id).order_by(Job.created_at.desc()).first()
+        )
+        if job is not None and job.mode == ProcessingMode.HIGHLIGHTS:
+            return ProcessingMode.HIGHLIGHTS
+    return ProcessingMode(settings.autopilot_clip_mode)
+
+
+def needs_approval(video_id: str, settings: Settings) -> bool:
+    """True if you approve this channel's videos yourself (set per channel on Telegram)."""
+    from autoreel.publish.account import account_for_video
+
+    account = account_for_video(video_id, settings)
+    if account is None:
+        return settings.autopilot_mode != "full"
+    return account.approval(settings) == "ask"
+
+
+def _plan(video_id: str, mode: ProcessingMode, settings: Settings):
+    if mode == ProcessingMode.HIGHLIGHTS and settings.autopilot_clip_mode != "highlights":
+        return plan_clips(video_id, mode, rules=best_clip_rules(settings))
+    return plan_clips(video_id, mode)
 
 
 def account_key_for_inbox_file(path: Path, settings: Settings) -> str:
@@ -145,11 +200,16 @@ def process_video_file(path: Path, settings: Settings | None = None, steps=None)
     try:
         series_name, from_file = _series_name_for(path)
         account_key = account_key_for_inbox_file(path, settings)
+        best_clips = wants_best_clips(path, account_key, settings)
+        if best_clips and not series_name.lower().endswith("best clips"):
+            series_name = f"{series_name[:69]} Best Clips"  # never mixed up with the story parts
         stored = _move(path, settings.data_dir / "originals")  # original is kept, never deleted
         from autoreel.automation.upload import series_sidecar
 
         series_sidecar(path).unlink(missing_ok=True)
         mode = ProcessingMode(settings.autopilot_clip_mode)
+        if best_clips:
+            mode = ProcessingMode.HIGHLIGHTS
         result.video_id = ingest_video(stored, mode=mode, copy=False, settings=settings).video_id
         set_series(result.video_id, series_name)
         name_note = (
@@ -225,10 +285,11 @@ def continue_video(
     try:
         _transcribe(video_id, settings, steps, retranscribe)
         subtitle_note = _subtitle_note(video_id, steps)
-        mode = ProcessingMode(settings.autopilot_clip_mode)
-        planned = steps.get("plan", plan_clips)(video_id, mode)
+        mode = video_mode(video_id, settings)
+        plan = steps.get("plan") or (lambda vid, m: _plan(vid, m, settings))
+        planned = plan(video_id, mode)
         result.clips_planned = len(planned.clips)
-        if settings.autopilot_mode == "full":
+        if not needs_approval(video_id, settings):
             _approve_and_schedule(video_id, settings, result)
             result.message = result.message or (
                 f"{name_note} {result.clips_approved} part(s) approved and "
@@ -236,9 +297,10 @@ def continue_video(
             )
         else:
             generate_captions(video_id, include_all=True)
+            what = "best clips" if mode == ProcessingMode.HIGHLIGHTS else "parts"
             result.message = (
-                f"{name_note} {result.clips_planned} parts are ready for review in the "
-                f"dashboard. Approve them, then schedule on the Publish page.{subtitle_note}"
+                f"{name_note} {result.clips_planned} {what} are ready for review. Approve them "
+                f"on Telegram (/approvals) or in the dashboard.{subtitle_note}"
             )
     except VideoBusyError as exc:  # someone else is on it; try again later
         result.ok = False

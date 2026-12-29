@@ -153,7 +153,8 @@ def test_two_videos_are_asked_about_one_after_the_other(pilot):
     p, bot = pilot
     p.handle_update({"update_id": 1, "message": video_message(7)})
     p.handle_update({"update_id": 2, "message": video_message(8)})
-    assert "after the 1 before it" in bot.sent[-1][0]
+    assert "after the 1 before it" in bot.sent[-2][0]
+    assert "Which channel" in bot.sent[-1][0]  # the open question is shown again
     tap(p, "ch:telugu")
     say(p, "Story One")
     tap(p, "go")

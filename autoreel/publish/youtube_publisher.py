@@ -105,8 +105,14 @@ def run_due_youtube(
     from autoreel.publish import publisher as pub
 
     pub.recover_stale()
+    if account.is_paused:
+        return []
     results = []
     for pid in pub.due_posts(account_key=account.key):
+        held = pub.hold_if_full(account.key)
+        if held:
+            results.append(held)
+            break
         reason = pub.waiting_for_part(pid)
         if reason:
             pub._update(pid, last_error=reason)

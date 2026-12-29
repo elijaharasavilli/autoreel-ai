@@ -40,6 +40,19 @@ account) or with `python -m autoreel.cli video-account VIDEO-ID telugu`, then us
 Or send the video to your Telegram bot: it asks the channel and the series name
 (docs/TELEGRAM_UPLOAD.md).
 
+## Best clips instead of a story
+
+Put a video in the `best clips` folder inside a channel's folder:
+
+```
+data\inbox\hindi\best clips\
+```
+
+AutoReel then makes only its strongest moments (20 to 60 seconds, set in `.env`), best score
+first, without Part numbers. You can also choose **Best clips** when you send a video on
+Telegram, or make a whole channel post best clips: `/settings` > the channel > **Make best
+clips**. The moments are picked mostly from speech, so talks, interviews and dialogue suit it.
+
 ## A long story in several videos
 
 Give every video of one story the same series name on the same account

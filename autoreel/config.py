@@ -32,6 +32,11 @@ class Settings(BaseSettings):
     clip_hard_max_seconds: float = 180.0  # platform limit, never exceeded by planning
     split_style: str = "suspense"  # "suspense" (cliffhanger endings) or "topic" (calm breaks)
 
+    # Best clips: the strongest short moments of a video, not a story in parts
+    best_clip_min_seconds: float = 20.0
+    best_clip_preferred_seconds: float = 35.0
+    best_clip_max_seconds: float = 60.0
+
     # Rendering (vertical video output)
     render_width: int = 1080
     render_height: int = 1920
@@ -57,6 +62,7 @@ class Settings(BaseSettings):
     instagram_account_id: str = ""  # Instagram account ID (from Meta Business settings)
     publish_times: str = "10:00,13:00,18:00,21:00"  # daily posting times (this computer's clock)
     publish_max_per_day: int = 4
+    publish_hard_max_per_day: int = 4  # no channel can ever post more than this in a day
     publish_per_series_per_day: int = 2  # each series gets this many posts a day
     publish_next_part_comment: bool = True  # comment "Part N is out" on the previous part
     cleanup_after_days: float = 3.0  # delete posted clip files after this many days (-1 = never)

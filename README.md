@@ -33,7 +33,8 @@ https://github.com/user-attachments/assets/1e7ddcbe-2a62-4688-a422-a4d5926e9bb6
 - **Subtitles, covers and captions.** Vertical Reels with burned in subtitles, a cover with the series name, and an Instagram caption with hashtags.
 - **English, Telugu and Hindi.** Each channel has its own language and its own posting times.
 - **Posts by itself, in order.** Part 5 waits until Part 4 is live, and Part 4 gets a "Part 5 is out now" comment.
-- **Telegram bot.** Send a video, approve parts, check the queue, retry or restart a channel from your phone.
+- **Telegram bot.** `/menu` has buttons for everything: watch and approve parts, posting times, videos a day, pause one channel, story parts or best clips.
+- **Daily limit.** At most 4 Reels a day on a channel, checked again before every post, on the laptop and on the cloud server.
 - **Cloud server.** A small free server keeps posting while the laptop sleeps.
 - **YouTube too.** Long parts can go to a YouTube channel with their own title and thumbnail.
 - **Analytics and a weekly report.** Views, saves and simple tips on what works.
@@ -192,7 +193,7 @@ autoreel/
 docs/             setup guides
 scripts/          Windows auto start, cloud server install, data of the web page
 docs/index.html   The web page that shows the cuts (docs/page: data, planner, drawings)
-tests/            259 pytest tests
+tests/            329 pytest tests
 ```
 
 ## License
